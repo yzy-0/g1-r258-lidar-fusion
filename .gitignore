@@ -1,0 +1,40 @@
+# ROS1 Catkin build artifacts
+build/
+devel/
+install/
+logs/
+.catkin_workspace
+
+# C++ / CMake
+*.o
+*.so
+*.a
+*.out
+CMakeFiles/
+CMakeCache.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Models, TensorRT engines, bags, media
+*.engine
+*.trt
+*.onnx
+*.pt
+*.pth
+*.weights
+*.bag
+*.bag.active
+*.mp4
+*.avi
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~
