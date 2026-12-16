@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.10)
+project(g1_perception_msgs)
+find_package(catkin REQUIRED COMPONENTS message_generation std_msgs sensor_msgs geometry_msgs)
+add_message_files(FILES SemanticObject2D.msg SemanticFrame2D.msg TrackedObject3D.msg TrackedObject3DArray.msg)
+generate_messages(DEPENDENCIES std_msgs sensor_msgs geometry_msgs)
+catkin_package(CATKIN_DEPENDS message_runtime std_msgs sensor_msgs geometry_msgs)

@@ -1,0 +1,19 @@
+std_msgs/Header header
+uint32 id
+uint32 class_id
+string label
+float32 score
+geometry_msgs/Pose pose
+geometry_msgs/Vector3 size
+geometry_msgs/Vector3 velocity
+# Nearest-surface distances relative to the base_link origin.
+float32 distance_3d_m
+float32 distance_xy_m
+float32 obs_age_ms
+time valid_until
+uint8 SOURCE_LIDAR=1
+uint8 SOURCE_VISION_DEPTH=2
+uint8 SOURCE_FUSED=3
+uint8 SOURCE_VISION_GEOM=4
+uint8 source
+bool is_valid

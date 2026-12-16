@@ -1,0 +1,16 @@
+# Offline/synthetic starting values, not field-calibrated acceptance settings.
+frontend: none  # none | r258_yolov7 | trt_yolov8_seg; default is 2B only.
+enable_viz: false
+RGBChannel: 8
+DepthRegistarionChannel: 8  # SDK spelling, registration geometry still unverified.
+sparse_geom:
+  min_depth_m: 0.2
+  max_depth_m: 3.0
+  voxel_size_m: 0.05
+  stride_px: 4
+  min_points_per_voxel: 2
+  ground_y_max_m: .inf  # Disabled until measured; optical +Y downward, not world height.
+  max_output_points: 2000
+  depth_max_age_ms: 420.0  # USB 2.0 temporary. USB 3.0 recommended 150.0 after retest.
+  confirm_frames: 2  # >1 requires consecutive optical-frame voxel hits, no motion compensation.
+# This template does not start a camera or enable live backprojection/ground filtering.

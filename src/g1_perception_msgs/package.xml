@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>g1_perception_msgs</name>
+  <version>0.1.0</version>
+  <description>Frame-level semantic and tracked 3D object contracts.</description>
+  <maintainer email="maintainers@example.com">G1 perception maintainers</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <build_depend>message_generation</build_depend>
+  <exec_depend>message_runtime</exec_depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+</package>

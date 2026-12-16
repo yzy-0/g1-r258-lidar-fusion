@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>g1_perception_fusion</name>
+  <version>0.1.0</version>
+  <description>Independent optical-frame sparse depth geometry baseline.</description>
+  <maintainer email="maintainers@example.com">G1 perception maintainers</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>roslaunch</exec_depend>
+</package>

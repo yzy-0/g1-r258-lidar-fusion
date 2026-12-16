@@ -1,0 +1,127 @@
+#include "g1_perception_fusion/sparse_geom_supplement.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+using namespace g1_perception_fusion;
+
+void require(bool condition, const char* message) {
+  if (!condition) throw std::runtime_error(message);
+}
+void near(double actual, double expected) {
+  require(std::abs(actual - expected) < 1e-9, "backprojection/centroid mismatch");
+}
+SparseGeomConfig config() {
+  SparseGeomConfig c;
+  c.stride_px = 1;
+  c.confirm_frames = 1;
+  c.min_points_per_voxel = 1;
+  c.voxel_size_m = 0.01;
+  return c;
+}
+void projection_and_noise() {
+  auto c = config();
+  c.voxel_size_m = 0.1;
+  c.min_points_per_voxel = 2;
+  SparseGeomSupplement core(c);
+  const auto r = core.process({1000, 1000, 1000}, 3, 1, {100, 100, 1, 0}, 1, 1.01);
+  require(r.status == SparseGeomStatus::OK && r.points.size() == 1, "voxel noise rejection");
+  near(r.points[0].x, 0.005);
+  near(r.points[0].y, 0);
+  near(r.points[0].z, 1);
+  c = config();
+  c.stride_px = 2;
+  SparseGeomSupplement sparse(c);
+  const auto s = sparse.process(std::vector<std::uint16_t>(9, 1000), 3, 3,
+                                {2, 4, 1, 1}, 1, 1);
+  require(s.points.size() == 4, "stride must sample both axes");
+  near(s.points.front().x, -0.5);
+  near(s.points.front().y, -0.25);
+  near(s.points.front().z, 1);
+}
+void invalid_depths() {
+  SparseGeomSupplement core(config());
+  auto r = core.process({0, 0, 0}, 3, 1, {1, 1, 0, 0}, 1, 1);
+  require(r.status == SparseGeomStatus::OK && r.points.empty(), "zero depth filtering");
+  r = core.process({0, 199, 3001, 65535}, 4, 1, {1, 1, 0, 0}, 2, 2);
+  require(r.status == SparseGeomStatus::OK && r.points.empty(), "out-of-range filtering");
+  r = core.process({200, 3000}, 2, 1, {1, 1, 0, 0}, 3, 3);
+  require(r.points.size() == 2, "inclusive depth bounds");
+}
+void stale_rejection() {
+  auto c = config();
+  c.depth_max_age_ms = 420;
+  SparseGeomSupplement core(c);
+  require(core.process({1000}, 1, 1, {1, 1, 0, 0}, 0, 0.42).points.size() == 1,
+          "age equality must be accepted");
+  const auto r = core.process({1000}, 1, 1, {1, 1, 0, 0}, 1, 1.421);
+  require(r.status == SparseGeomStatus::STALE && r.points.empty(), "stale output must be empty");
+  c.depth_max_age_ms = 150;
+  SparseGeomSupplement usb3(c);
+  const auto u = usb3.process({1000}, 1, 1, {1, 1, 0, 0}, 1, 1.2);
+  require(u.status == SparseGeomStatus::STALE && u.points.empty(), "age threshold is configurable");
+}
+void output_cap() {
+  auto c = config();
+  c.max_output_points = 3;
+  SparseGeomSupplement core(c);
+  const auto r = core.process(std::vector<std::uint16_t>(20, 1000), 20, 1,
+                              {1, 1, 0, 0}, 1, 1);
+  require(r.status == SparseGeomStatus::OK && r.points.size() == 3, "hard output cap");
+  near(r.points[0].x, 0);
+  near(r.points[2].x, 2);
+}
+void ground_and_confirmation() {
+  auto c = config();
+  c.ground_y_max_m = 0;
+  c.confirm_frames = 2;
+  SparseGeomSupplement core(c);
+  const auto run = [&](double stamp) {
+    return core.process({1000, 1000, 1000}, 1, 3, {1, 1, 0, 1}, stamp, stamp);
+  };
+  require(run(1).points.empty(), "first observation requires confirmation");
+  require(run(1).points.empty(), "repeated stamp cannot confirm");
+  require(run(1.1).points.size() == 2, "optical Y filter and confirmation");
+  const auto stale = core.process({1000}, 1, 1, {1, 1, 0, 0}, 1.2, 2);
+  require(stale.status == SparseGeomStatus::STALE && stale.points.empty(), "stale reset");
+  require(run(2.1).points.empty(), "stale frame clears confirmation");
+  require(run(2.2).points.size() == 2, "reconfirmed");
+  require(run(3).points.empty(), "long gap clears confirmation");
+  core.reset();
+  require(run(3.1).points.empty(), "explicit reset");
+}
+void invalid_inputs() {
+  SparseGeomSupplement core(config());
+  const auto check = [](const SparseGeomResult& r) {
+    require(r.status == SparseGeomStatus::INVALID_INPUT && r.points.empty(), "invalid input status");
+  };
+  check(core.process({1000}, 2, 1, {1, 1, 0, 0}, 1, 1));
+  check(core.process({}, 0, 0, {1, 1, 0, 0}, 1, 1));
+  check(core.process({1000}, 1, 1, {0, 1, 0, 0}, 1, 1));
+  check(core.process({1000}, 1, 1, {1, 1, 0, 0}, 2, 1));
+  check(core.process({1000}, 1, 1, {1, 1, 0, 0}, 1,
+                     std::numeric_limits<double>::quiet_NaN()));
+  check(core.process({1000}, 1, 1, {1e-300, 1, 1, 0}, 1, 1));
+  auto c = config();
+  c.stride_px = 0;
+  bool threw = false;
+  try { SparseGeomSupplement bad(c); } catch (const std::invalid_argument&) { threw = true; }
+  require(threw, "invalid config must be rejected");
+}
+int main() {
+  try {
+    projection_and_noise(); std::cout << "PASS projection_and_noise\n";
+    invalid_depths(); std::cout << "PASS invalid_depths\n";
+    stale_rejection(); std::cout << "PASS stale_rejection\n";
+    output_cap(); std::cout << "PASS output_cap\n";
+    ground_and_confirmation(); std::cout << "PASS ground_and_confirmation\n";
+    invalid_inputs(); std::cout << "PASS invalid_inputs\n";
+    std::cout << "All 6 test groups passed.\n";
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "FAIL " << e.what() << '\n';
+    return 1;
+  }
+}

@@ -1,0 +1,27 @@
+cmake_minimum_required(VERSION 3.10)
+project(g1_perception_fusion LANGUAGES CXX)
+option(G1_FUSION_STANDALONE "Build the core and tests without ROS" OFF)
+if(NOT G1_FUSION_STANDALONE)
+  find_package(catkin REQUIRED)
+  catkin_package(INCLUDE_DIRS include LIBRARIES sparse_geom_supplement)
+endif()
+add_library(sparse_geom_supplement src/sparse_geom_supplement.cpp)
+target_include_directories(sparse_geom_supplement PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_compile_features(sparse_geom_supplement PUBLIC cxx_std_17)
+set_target_properties(sparse_geom_supplement PROPERTIES CXX_EXTENSIONS OFF)
+if(G1_FUSION_STANDALONE OR CATKIN_ENABLE_TESTING)
+  enable_testing()
+  add_executable(test_sparse_geom_supplement tests/test_sparse_geom_supplement.cpp)
+  target_link_libraries(test_sparse_geom_supplement PRIVATE sparse_geom_supplement)
+  add_test(NAME sparse_geom_supplement COMMAND test_sparse_geom_supplement)
+endif()
+if(NOT G1_FUSION_STANDALONE)
+  install(TARGETS sparse_geom_supplement
+    ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+    LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+    RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  install(DIRECTORY include/${PROJECT_NAME}/ DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
+  install(DIRECTORY config launch DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+endif()
