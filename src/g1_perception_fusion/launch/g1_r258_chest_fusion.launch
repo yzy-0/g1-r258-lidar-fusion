@@ -1,0 +1,10 @@
+<launch>
+  <arg name="enable_viz" default="false" />
+  <node pkg="g1_vision_frontends" type="r258_yolov7_demo_node"
+        name="r258_yolov7_demo_node" output="screen"
+        args="_sync_tol_ms:=250.0 _enable_viz:=$(arg enable_viz)" />
+  <node pkg="g1_perception_fusion" type="semantic_lidar_fusion_node"
+        name="semantic_lidar_fusion_node" output="screen">
+    <rosparam command="load" file="$(find g1_perception_fusion)/config/r258_chest_extrinsics.yaml" />
+  </node>
+</launch>
