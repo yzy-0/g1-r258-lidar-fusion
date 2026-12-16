@@ -21,14 +21,15 @@ Consumes onboard R258 (NU4100) YOLOv7 detections together with aligned color and
 | `~sync_tol_ms` | `250.0` | `double` (ms) |
 | `~enable_viz` | `true` | `bool` |
 
-## Example Usage (Static Desk Demo)
+## Example Usage
 
 ```bash
-rosrun g1_vision_frontends r258_yolov7_demo_node _sync_tol_ms:=600.0 _enable_viz:=true
+rosrun g1_vision_frontends r258_yolov7_demo_node _sync_tol_ms:=250.0 _enable_viz:=true
 ```
 
-## Known Limitations (Current Stage)
+## Notes & Known Limitations (Current Stage)
 
-- **USB 2.0 3-stream concurrency**: Under temporary USB 2.0 (`480 Mbps`) operation with 1280×720 color + depth + onboard YOLOv7 enabled simultaneously, measured throughput is ~6–6.5 Hz and cross-topic timestamp offset requires `_sync_tol_ms:=600.0` for static desk demos. Tightening synchronization and achieving ≥ 10 FPS requires USB 3.0 (`5000 Mbps`) A/B validation and SDK `FrameIndex`/acquisition timestamp alignment.
-- **Minimal bitmap font**: `bbox_depth_estimator.cpp` uses a lightweight dependency-free 5×7 bitmap glyph subset for debug text rendering (unmapped characters render as blank spaces).
-- **Physical distance accuracy (T2)**: Depth readout is wired end-to-end, but physical tape-measure ground-truth accuracy (0.2–5 m) has not yet been calibrated/verified.
+- **Hardware timestamp synchronization**: With `ros_objectdetection_publisher.cpp` patched to use R258 hardware `iFrame->Timestamp` (matching color and depth publishers), measured `dt_det_ms` is median `-25.4 ms` (P95 `41.1 ms`) and `dt_dep_ms` is median `-158.8 ms` (P95 `162.7 ms`) under USB 2.0 3-stream concurrency; default `_sync_tol_ms:=250.0` pairs frames cleanly.
+- **USB 2.0 3-stream concurrency**: Under temporary USB 2.0 (`480 Mbps`) operation with 1280×720 color + depth + onboard YOLOv7 enabled simultaneously, measured throughput is ~5–6.5 Hz. Achieving ≥ 10 FPS requires USB 3.0 (`5000 Mbps`) A/B validation.
+- **Dependency-free overlay renderer**: `bbox_depth_estimator.cpp` renders 3 px green boxes and 2× scaled 5×7 uppercase ASCII labels (with dark background pills) without OpenCV/FreeType.
+- **Physical distance accuracy (T2)**: Depth readout is wired end-to-end (outputs `N/A` inside near blind zone or when valid depth ratio is below threshold), and physical tape-measure ground-truth accuracy (0.5–5 m) is pending field check.
