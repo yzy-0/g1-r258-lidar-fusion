@@ -1,9 +1,9 @@
 <launch>
   <arg name="enable_viz" default="false" />
-  <arg name="sync_tol_ms" default="400.0" />
+  <arg name="sync_tol_ms" default="200.0" />
   <arg name="lock_exposure" default="true" />
-  <arg name="exposure_us" default="6000.0" />
-  <arg name="analog_gain" default="3.0" />
+  <arg name="exposure_us" default="3000.0" />
+  <arg name="analog_gain" default="6.0" />
   <node pkg="g1_vision_frontends" type="r258_yolov7_demo_node"
         name="r258_yolov7_demo_node" output="screen"
         args="_sync_tol_ms:=$(arg sync_tol_ms) _enable_viz:=$(arg enable_viz)" />
