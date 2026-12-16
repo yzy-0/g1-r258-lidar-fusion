@@ -11,8 +11,12 @@
     <rosparam command="load" file="$(find g1_perception_fusion)/config/r258_chest_extrinsics.yaml" />
   </node>
   <!-- Automatically lock R258 RGB (Sensor_ID=2) exposure after streams initialize to prevent 50Hz AE oscillation -->
-  <node if="$(arg lock_exposure)" pkg="dynamic_reconfigure" type="dynparam"
-        name="r258_lock_rgb_exposure" output="screen"
-        launch-prefix="bash -c 'sleep 4; exec $0 $@'"
-        args="set /inudev_ros_nodelet &quot;{'Auto_Sensor_Control': False, 'Sensor_ID': 2, 'Exposure': $(arg exposure_us), 'Analog_Gain': $(arg analog_gain)}&quot;" />
+  <node if="$(arg lock_exposure)" pkg="g1_perception_fusion" type="lock_r258_exposure.py"
+        name="r258_lock_rgb_exposure" output="screen">
+    <param name="delay_sec" value="4.0" />
+    <param name="target_node" value="/inudev_ros_nodelet" />
+    <param name="sensor_id" value="2" />
+    <param name="exposure_us" value="$(arg exposure_us)" />
+    <param name="analog_gain" value="$(arg analog_gain)" />
+  </node>
 </launch>
