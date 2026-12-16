@@ -23,6 +23,7 @@ class R258Yolov7DemoNode {
     private_nh_.param<std::string>("depth_topic", depth_topic_, "/camera/aligned_depth_to_color/image_raw");
     private_nh_.param("sync_tol_ms", sync_tol_ms_, 250.0);
     private_nh_.param("enable_viz", enable_viz_, true);
+    private_nh_.param("viz_hold_ms", viz_hold_ms_, 700.0);
     semantic_pub_ = nh_.advertise<g1_perception_msgs::SemanticFrame2D>("/perception/semantic_2d", 1);
     debug_pub_ = nh_.advertise<sensor_msgs::Image>("/perception/debug_image", 1);
     detections_sub_ = nh_.subscribe(detections_topic_, 1, &R258Yolov7DemoNode::detectionsCallback, this);
@@ -101,6 +102,13 @@ class R258Yolov7DemoNode {
     semantic_pub_.publish(frame);
     if (enable_viz_ && debug_pub_.getNumSubscribers() > 0) {
       const ros::Time now = ros::Time::now();
+      if (!rendered.empty()) {
+        last_rendered_ = rendered;
+        last_rendered_time_ = now;
+      } else if (!last_rendered_.empty() && !last_rendered_time_.isZero() &&
+                 (now - last_rendered_time_).toSec() * 1000.0 <= viz_hold_ms_) {
+        rendered = last_rendered_;
+      }
       if (!last_viz_.isZero() && (now - last_viz_).toSec() < 0.2) return;
       g1_vision_frontends::Image image{color_->width, color_->height, color_->step, color_->data};
       if (!g1_vision_frontends::render(image, rendered, "R258 YOLOv7")) return;
@@ -118,6 +126,9 @@ class R258Yolov7DemoNode {
   std::string detections_topic_, color_topic_, depth_topic_;
   double sync_tol_ms_ = 250.0;
   bool enable_viz_ = true;
+  double viz_hold_ms_ = 700.0;
+  std::vector<g1_vision_frontends::Detection> last_rendered_;
+  ros::Time last_rendered_time_;
   std::uint32_t session_id_ = 1;
   std::uint32_t last_det_seq_ = 0;
   bool has_last_det_seq_ = false;
