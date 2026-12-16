@@ -1,5 +1,8 @@
 <launch>
   <arg name="enable_viz" default="false" />
+  <arg name="lock_exposure" default="true" />
+  <arg name="exposure_us" default="6000.0" />
+  <arg name="analog_gain" default="3.0" />
   <node pkg="g1_vision_frontends" type="r258_yolov7_demo_node"
         name="r258_yolov7_demo_node" output="screen"
         args="_sync_tol_ms:=250.0 _enable_viz:=$(arg enable_viz)" />
@@ -7,4 +10,9 @@
         name="semantic_lidar_fusion_node" output="screen">
     <rosparam command="load" file="$(find g1_perception_fusion)/config/r258_chest_extrinsics.yaml" />
   </node>
+  <!-- Automatically lock R258 RGB (Sensor_ID=2) exposure after streams initialize to prevent 50Hz AE oscillation -->
+  <node if="$(arg lock_exposure)" pkg="dynamic_reconfigure" type="dynparam"
+        name="r258_lock_rgb_exposure" output="screen"
+        launch-prefix="bash -c 'sleep 4; exec $0 $@'"
+        args="set /inudev_ros_nodelet &quot;{'Auto_Sensor_Control': False, 'Sensor_ID': 2, 'Exposure': $(arg exposure_us), 'Analog_Gain': $(arg analog_gain)}&quot;" />
 </launch>
