@@ -2,6 +2,8 @@
 
 #include <cmath>
 #include <iostream>
+#include <fstream>
+#include <string>
 #include <limits>
 #include <stdexcept>
 
@@ -110,18 +112,68 @@ void invalid_inputs() {
   try { SparseGeomSupplement bad(c); } catch (const std::invalid_argument&) { threw = true; }
   require(threw, "invalid config must be rejected");
 }
-int main() {
-  try {
-    projection_and_noise(); std::cout << "PASS projection_and_noise\n";
-    invalid_depths(); std::cout << "PASS invalid_depths\n";
-    stale_rejection(); std::cout << "PASS stale_rejection\n";
-    output_cap(); std::cout << "PASS output_cap\n";
-    ground_and_confirmation(); std::cout << "PASS ground_and_confirmation\n";
-    invalid_inputs(); std::cout << "PASS invalid_inputs\n";
-    std::cout << "All 6 test groups passed.\n";
-    return 0;
-  } catch (const std::exception& e) {
-    std::cerr << "FAIL " << e.what() << '\n';
+std::string xml_escape(const std::string& text) {
+  std::string escaped;
+  for (const char ch : text) {
+    switch (ch) {
+      case '&': escaped += "&amp;"; break;
+      case '<': escaped += "&lt;"; break;
+      case '>': escaped += "&gt;"; break;
+      case '\"': escaped += "&quot;"; break;
+      case '\'': escaped += "&apos;"; break;
+      default: escaped += ch;
+    }
+  }
+  return escaped;
+}
+
+int main(int argc, char* argv[]) {
+  if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--junit")) {
+    std::cerr << "Usage: test_sparse_geom_supplement [--junit <path>]\n";
     return 1;
   }
+  const struct TestCase {
+    const char* name;
+    void (*run)();
+  } tests[] = {
+    {"projection_and_noise", projection_and_noise},
+    {"invalid_depths", invalid_depths},
+    {"stale_rejection", stale_rejection},
+    {"output_cap", output_cap},
+    {"ground_and_confirmation", ground_and_confirmation},
+    {"invalid_inputs", invalid_inputs},
+  };
+  int failures = 0;
+  std::string cases;
+  for (const auto& test : tests) {
+    cases += std::string("  <testcase classname=\"sparse_geom_supplement\" name=\"") +
+             test.name + "\">";
+    try {
+      test.run();
+      std::cout << "PASS " << test.name << '\n';
+    } catch (const std::exception& e) {
+      ++failures;
+      std::cerr << "FAIL " << test.name << ": " << e.what() << '\n';
+      cases += "<failure message=\"" + xml_escape(e.what()) + "\"/>";
+    } catch (...) {
+      ++failures;
+      std::cerr << "FAIL " << test.name << ": unknown exception\n";
+      cases += "<failure message=\"unknown exception\"/>";
+    }
+    cases += "</testcase>\n";
+  }
+  if (argc == 3) {
+    std::ofstream report(argv[2]);
+    report << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+           << "<testsuite name=\"sparse_geom_supplement\" tests=\"6\" failures=\""
+           << failures << "\" errors=\"0\" skipped=\"0\">\n"
+           << cases << "</testsuite>\n";
+    report.close();
+    if (!report) {
+      std::cerr << "Cannot write JUnit report: " << argv[2] << '\n';
+      return 1;
+    }
+  }
+  if (failures == 0) std::cout << "All 6 test groups passed.\n";
+  return failures == 0 ? 0 : 1;
 }

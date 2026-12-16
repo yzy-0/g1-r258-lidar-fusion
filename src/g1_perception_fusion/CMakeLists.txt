@@ -16,6 +16,14 @@ if(G1_FUSION_STANDALONE OR CATKIN_ENABLE_TESTING)
   add_executable(test_sparse_geom_supplement tests/test_sparse_geom_supplement.cpp)
   target_link_libraries(test_sparse_geom_supplement PRIVATE sparse_geom_supplement)
   add_test(NAME sparse_geom_supplement COMMAND test_sparse_geom_supplement)
+  if(NOT G1_FUSION_STANDALONE)
+    set(sparse_geom_test_results_dir "${CATKIN_TEST_RESULTS_DIR}/${PROJECT_NAME}")
+    file(MAKE_DIRECTORY "${sparse_geom_test_results_dir}")
+    catkin_run_tests_target(gtest test_sparse_geom_supplement
+      test_sparse_geom_supplement.xml
+      COMMAND "$<TARGET_FILE:test_sparse_geom_supplement> --junit ${sparse_geom_test_results_dir}/test_sparse_geom_supplement.xml"
+      DEPENDENCIES test_sparse_geom_supplement)
+  endif()
 endif()
 if(NOT G1_FUSION_STANDALONE)
   install(TARGETS sparse_geom_supplement
