@@ -18,7 +18,7 @@ Unitree G1 可插拔视觉＋激光雷达融合感知测试框架（**芯明 XIN
 ```text
 g1-r258-lidar-fusion/
 ├── docs/
-│   └── design-v3.2-r258-lidar-fusion.md   # 冻结版完整技术方案（v3.2）
+│   └── design-v3.3-r258-lidar-fusion.md   # 冻结版完整技术方案（v3.3）
 └── src/
     ├── g1_perception_msgs/                # 帧级统一消息契约 (SemanticFrame2D / TrackedObject3D)
     ├── g1_vision_frontends/               # 可插拔视觉前端 (R258 端侧 YOLOv7 适配器 / TensorRT YOLOv8n-seg)
@@ -27,4 +27,4 @@ g1-r258-lidar-fusion/
 
 ## 文档
 
-- 完整技术设计、SDK 4.36 配置清单、源码补丁与 T0–T5 验收方案见：[docs/design-v3.2-r258-lidar-fusion.md](docs/design-v3.2-r258-lidar-fusion.md)
+- 完整技术设计、SDK 4.36 配置清单、源码补丁与 T0–T5 验收方案见：[docs/design-v3.3-r258-lidar-fusion.md](docs/design-v3.3-r258-lidar-fusion.md)
