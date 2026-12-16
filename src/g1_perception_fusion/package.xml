@@ -2,12 +2,15 @@
 <package format="2">
   <name>g1_perception_fusion</name>
   <version>0.1.0</version>
-  <description>Independent optical-frame sparse depth geometry baseline.</description>
+  <description>Independent optical-frame sparse depth geometry and semantic LiDAR fusion.</description>
   <maintainer email="maintainers@example.com">G1 perception maintainers</maintainer>
   <license>Proprietary</license>
   <buildtool_depend>catkin</buildtool_depend>
   <depend>roscpp</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>g1_perception_msgs</depend>
   <exec_depend>roslaunch</exec_depend>
 </package>

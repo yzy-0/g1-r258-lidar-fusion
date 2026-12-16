@@ -1,0 +1,92 @@
+#include "g1_perception_fusion/semantic_lidar_fusion.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+#include <g1_perception_msgs/SemanticFrame2D.h>
+#include <g1_perception_msgs/TrackedObject3DArray.h>
+#include <geometry_msgs/Vector3.h>
+#include <ros/ros.h>
+#include <sensor_msgs/CameraInfo.h>
+#include <sensor_msgs/PointCloud2.h>
+#include <sensor_msgs/point_cloud2_iterator.h>
+#include <visualization_msgs/MarkerArray.h>
+#ifdef G1_HAS_LIVOX_MSG
+#include <livox_ros_driver2/CustomMsg.h>
+#endif
+using g1_perception_fusion::Detection2D;
+using g1_perception_fusion::Extrinsics;
+using g1_perception_fusion::FusedObject3D;
+using g1_perception_fusion::Intrinsics;
+using g1_perception_fusion::LidarPoint;
+using g1_perception_fusion::SemanticLidarFusion;
+namespace {
+class SemanticLidarFusionNode {
+ public:
+  SemanticLidarFusionNode() : private_nh_("~") {
+    private_nh_.param<std::string>("lidar_topic", lidar_topic_, "/livox/lidar");
+    private_nh_.param<std::string>("lidar_frame_id", lidar_frame_id_, "livox_frame");
+    std::vector<double> rotation{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    std::vector<double> translation{0.0, 0.0, 0.0};
+    private_nh_.param("extrinsics_R", rotation, rotation);
+    private_nh_.param("extrinsics_t", translation, translation);
+    private_nh_.param("cloud_max_age_ms", cloud_max_age_ms_, 500.0);
+    extrinsics_.R = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    extrinsics_.t = {0.0, 0.0, 0.0};
+    if (rotation.size() == 9) std::copy(rotation.begin(), rotation.end(), extrinsics_.R.begin());
+    if (translation.size() == 3) std::copy(translation.begin(), translation.end(), extrinsics_.t.begin());
+    semantic_sub_ = nh_.subscribe("/perception/semantic_2d", 1, &SemanticLidarFusionNode::semanticCallback, this);
+    camera_info_sub_ = nh_.subscribe("/camera/color/camera_info", 1, &SemanticLidarFusionNode::cameraInfoCallback, this);
+    objects_pub_ = nh_.advertise<g1_perception_msgs::TrackedObject3DArray>("/perception/tracked_objects_3d", 1);
+    marker_pub_ = nh_.advertise<visualization_msgs::MarkerArray>("/perception/tracked_markers", 1);
+#ifdef G1_HAS_LIVOX_MSG
+    livox_sub_ = nh_.subscribe(lidar_topic_, 1, &SemanticLidarFusionNode::livoxCallback, this);
+#else
+    pointcloud_sub_ = nh_.subscribe(lidar_topic_, 1, &SemanticLidarFusionNode::pointCloudCallback, this);
+#endif
+  }
+ private:
+  void cameraInfoCallback(const sensor_msgs::CameraInfoConstPtr& message) { intrinsics_.fx = message->K[0]; intrinsics_.fy = message->K[4]; intrinsics_.cx = message->K[2]; intrinsics_.cy = message->K[5]; intrinsics_.width = message->width; intrinsics_.height = message->height; have_camera_info_ = true; }
+  void pointCloudCallback(const sensor_msgs::PointCloud2ConstPtr& message) {
+    cloud_.clear(); cloud_stamp_ = message->header.stamp;
+    int x_offset = -1; int y_offset = -1; int z_offset = -1; int reflectivity_offset = -1;
+    for (const auto& field : message->fields) { if (field.name == "x") x_offset = static_cast<int>(field.offset); else if (field.name == "y") y_offset = static_cast<int>(field.offset); else if (field.name == "z") z_offset = static_cast<int>(field.offset); else if (field.name == "reflectivity") reflectivity_offset = static_cast<int>(field.offset); }
+    if (x_offset < 0 || y_offset < 0 || z_offset < 0 || message->point_step == 0) return;
+    const std::size_t count = static_cast<std::size_t>(message->width) * message->height;
+    cloud_.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) { const std::size_t offset = index * message->point_step; if (offset + static_cast<std::size_t>(std::max({x_offset, y_offset, z_offset})) + sizeof(float) > message->data.size()) break; LidarPoint point; std::memcpy(&point.x, &message->data[offset + x_offset], sizeof(float)); std::memcpy(&point.y, &message->data[offset + y_offset], sizeof(float)); std::memcpy(&point.z, &message->data[offset + z_offset], sizeof(float)); if (reflectivity_offset >= 0 && offset + static_cast<std::size_t>(reflectivity_offset) + sizeof(float) <= message->data.size()) std::memcpy(&point.reflectivity, &message->data[offset + reflectivity_offset], sizeof(float)); cloud_.push_back(point); }
+  }
+#ifdef G1_HAS_LIVOX_MSG
+  void livoxCallback(const livox_ros_driver2::CustomMsgConstPtr& message) { cloud_.clear(); cloud_stamp_ = message->header.stamp; cloud_.reserve(message->points.size()); for (const auto& input : message->points) cloud_.push_back({input.x, input.y, input.z, static_cast<float>(input.reflectivity)}); }
+#endif
+  void semanticCallback(const g1_perception_msgs::SemanticFrame2DConstPtr& message) {
+    if (!have_camera_info_) return;
+    static const std::vector<LidarPoint> kEmptyCloud;
+    const bool cloud_fresh = !cloud_.empty() && !cloud_stamp_.isZero() &&
+                             std::abs((message->header.stamp - cloud_stamp_).toSec()) * 1000.0 <= cloud_max_age_ms_;
+    const std::vector<LidarPoint>& active_cloud = cloud_fresh ? cloud_ : kEmptyCloud;
+    std::vector<Detection2D> detections; detections.reserve(message->objects.size());
+    for (const auto& input : message->objects) { Detection2D detection; detection.class_id = input.class_id; detection.label = input.label; detection.score = input.score; detection.x = input.bbox.x_offset; detection.y = input.bbox.y_offset; detection.width = input.bbox.width; detection.height = input.bbox.height; detections.push_back(detection); }
+    const std::vector<FusedObject3D> fused = fusion_.fuseAndTrack(message->header.stamp.toSec(), detections, active_cloud, intrinsics_, extrinsics_);
+    g1_perception_msgs::TrackedObject3DArray output; output.header = message->header; output.header.frame_id = lidar_frame_id_;
+    for (const FusedObject3D& object : fused) { g1_perception_msgs::TrackedObject3D item; item.header = output.header; item.id = object.id; item.class_id = object.class_id; item.label = object.label; item.score = object.score; item.pose.position.x = object.x; item.pose.position.y = object.y; item.pose.position.z = object.z; item.pose.orientation.w = 1.0; item.size.x = object.sx; item.size.y = object.sy; item.size.z = object.sz; item.velocity.x = object.vx; item.velocity.y = object.vy; item.velocity.z = object.vz; item.distance_3d_m = static_cast<float>(object.distance_3d_m); item.distance_xy_m = static_cast<float>(object.distance_xy_m); item.obs_age_ms = 0.0F; item.source = object.source; item.is_valid = object.is_valid; output.objects.push_back(item); }
+    objects_pub_.publish(output);
+    if (marker_pub_.getNumSubscribers() > 0) publishMarkers(output);
+  }
+  void publishMarkers(const g1_perception_msgs::TrackedObject3DArray& objects) {
+    visualization_msgs::MarkerArray markers; int marker_id = 0;
+    for (const auto& object : objects.objects) { visualization_msgs::Marker cube; cube.header = objects.header; cube.ns = "semantic_lidar_fusion"; cube.id = marker_id++; cube.type = visualization_msgs::Marker::CUBE; cube.action = visualization_msgs::Marker::ADD; cube.pose = object.pose; cube.scale = object.size; cube.color.r = 0.1F; cube.color.g = 0.8F; cube.color.b = 0.2F; cube.color.a = 0.55F; cube.lifetime = ros::Duration(0.25); markers.markers.push_back(cube); visualization_msgs::Marker text; text.header = objects.header; text.ns = "semantic_lidar_fusion_label"; text.id = marker_id++; text.type = visualization_msgs::Marker::TEXT_VIEW_FACING; text.action = visualization_msgs::Marker::ADD; text.pose = object.pose; text.pose.position.z += object.size.z * 0.5 + 0.15; text.scale.z = 0.22; text.color.r = 1.0F; text.color.g = 1.0F; text.color.b = 1.0F; text.color.a = 1.0F; text.text = object.label + " #" + std::to_string(object.id) + " " + std::to_string(object.distance_3d_m).substr(0, 4) + "m"; text.lifetime = ros::Duration(0.25); markers.markers.push_back(text); }
+    marker_pub_.publish(markers);
+  }
+  ros::NodeHandle nh_; ros::NodeHandle private_nh_; ros::Subscriber semantic_sub_; ros::Subscriber camera_info_sub_; ros::Publisher objects_pub_; ros::Publisher marker_pub_; std::string lidar_topic_; std::string lidar_frame_id_; double cloud_max_age_ms_ = 500.0; Intrinsics intrinsics_; Extrinsics extrinsics_; SemanticLidarFusion fusion_; std::vector<LidarPoint> cloud_; ros::Time cloud_stamp_; bool have_camera_info_ = false;
+#ifdef G1_HAS_LIVOX_MSG
+  ros::Subscriber livox_sub_;
+#else
+  ros::Subscriber pointcloud_sub_;
+#endif
+};
+}
+int main(int argc, char** argv) { ros::init(argc, argv, "semantic_lidar_fusion_node"); SemanticLidarFusionNode node; ros::spin(); return 0; }
