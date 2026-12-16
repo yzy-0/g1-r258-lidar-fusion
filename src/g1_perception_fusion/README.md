@@ -24,4 +24,32 @@ ctest --test-dir build/offline-cmake -C Release --output-on-failure
 
 Windows MSVC ???????? CMake ?????? Debug PDB ?????????? NMake?`-DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release`???? CTest ????
 
-`launch/g1_r258_fusion_test.launch` ?????????????????????????????????? ROS ?????????????????????????? launch ????????`frontend:=none` ????? 2B????????????????????? CNN??????? TF ????????????
+## ROS1 sparse geometry sidecar (Z1)
+
+`roslaunch g1_perception_fusion g1_r258_fusion_test.launch` starts only
+`sparse_geom_node` by default. Set `run_sparse_geom:=false` to disable it.
+The launch keeps `frontend:=none` and `enable_viz:=false` and starts no camera,
+TF publisher or navigation writer.
+
+All core settings and the three adapter settings (`depth_topic`,
+`camera_info_topic`, `output_frame_id`) load from `/g1_r258_fusion_test/sparse_geom`.
+Node-private parameters override these values. Defaults match
+`config/r258_fusion_test.yaml`. An empty `output_frame_id` preserves the input
+optical frame. A nonempty value only labels the coordinates and performs no TF
+transform. Use it only for an equivalent optical frame.
+
+The node accepts packed little-endian `mono16`/`16UC1` millimetre optical-Z depth,
+requires matching CameraInfo dimensions and finite valid intrinsics, and rejects
+future depth timestamps. Input queues and output queues have size 1.
+Outputs are `/g1_r258_fusion_test/sparse_geom/points` (XYZ float32) and
+`/g1_r258_fusion_test/sparse_geom/status` (status, points, age_ms, proc_ms).
+Depth-triggered clouds preserve the depth timestamp. Faults immediately reset
+confirmation history and publish an empty cloud.
+
+A 10 Hz wall timer checks both ROS timestamp age and monotonic time since the
+last valid receipt. It resets the core and repeatedly publishes STALE with zero
+points after `depth_max_age_ms`, including when simulated ROS time is paused.
+Watchdog clouds retain the most recent depth header (zero stamp before any
+input). A recovered stream must satisfy `confirm_frames` again. CameraInfo is
+cached, with no synchronization or extrinsic/registration validation. Live ROS
+build and replay remain separate acceptance steps from standalone core tests.

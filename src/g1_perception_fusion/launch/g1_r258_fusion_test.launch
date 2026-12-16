@@ -1,16 +1,19 @@
 <launch>
-  <!-- Parameter framework only. No live node/driver/TF publisher in this batch.
-       Real input use awaits time, Z definition, intrinsics and registration acceptance.
+  <!-- Read-only geometry sidecar. No driver, TF publisher or navigation writer.
+       Live geometry still requires registration/intrinsics/time acceptance.
        Switching frontends requires stopping the previous frontend AND device CNN. -->
   <arg name="frontend" default="none" doc="none | r258_yolov7 | trt_yolov8_seg" />
   <arg name="enable_viz" default="false" />
+  <arg name="run_sparse_geom" default="true" />
   <arg name="config" default="$(find g1_perception_fusion)/config/r258_fusion_test.yaml" />
-  <!-- Deliberately no placeholder executables or missing includes. Future adapters
-       attach to the mutually exclusive selection parameters below. -->
-  <group ns="g1_r258_fusion_test">
+  <!-- Frontend and visualization selection remains configuration-only. -->
+  <group ns="/g1_r258_fusion_test">
     <rosparam command="load" file="$(arg config)" />
     <!-- Dictionary lookup rejects unsupported selections during launch expansion. -->
     <param name="frontend" value="$(eval {'none': 'none', 'r258_yolov7': 'r258_yolov7', 'trt_yolov8_seg': 'trt_yolov8_seg'}[arg('frontend')])" />
+    <param name="run_sparse_geom" value="$(arg run_sparse_geom)" type="bool" />
+    <node if="$(arg run_sparse_geom)" pkg="g1_perception_fusion"
+          type="sparse_geom_node" name="sparse_geom_node" output="screen" />
     <param name="enable_viz" value="$(arg enable_viz)" type="bool" />
     <param name="frontends/r258_yolov7/enabled" value="$(eval arg('frontend') == 'r258_yolov7')" type="bool" />
     <param name="frontends/trt_yolov8_seg/enabled" value="$(eval arg('frontend') == 'trt_yolov8_seg')" type="bool" />
