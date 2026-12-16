@@ -1,45 +1,44 @@
-# N0 基线 + T0 灰度定性 + T1 前置取证报告（2026-12-16）
+# 现场快照与前置取证报告（2026-12-16，双边复核修订版）
 
-> **执行方式**：全过程纯只读探查，未修改或重启 G1 上任何正在运行的导航或相机进程。
+> **报告定位**：本报告为**纯只读现场快照与前置取证记录**（尚非完整 N0、T0、T1 验收通过报告）。所有过度表述已按 `gpt-6.3-astra (high)` 与 Antigravity 双边复核意见收紧。
 > **依据方案**：[design-v3.3-r258-lidar-fusion.md](design-v3.3-r258-lidar-fusion.md)
 
 ---
 
-## 1. 重大结论摘要
+## 1. 复核后的结论摘要（区分已观测事实与待补证项）
 
-| 检查项 | 实测结论 | 状态 |
+| 检查项 | 已观测事实（仅限本次快照） | 状态与待补证项 |
 |---|---|---|
-| **T0｜R258 彩色/灰度定性** | **破案并锁定分支 A（真彩色）**：`M4.51L` 真彩 ISP 通道为 **`8`**（非 `4`）。当前 `RGBChannel: 8` 下 `/camera/color/image_raw` 实测 `1280×720 rgb8`，`max\|R-G\|=196, max\|G-B\|=117` | ✅ 通过 |
-| **R258 深度配准尺寸与有效率** | `DepthRegistarionChannel: 8` 下 `/camera/aligned_depth_to_color/image_raw` 实测 **`1280×720 mono16`**（与 RGB 同尺寸），有效像素率 `61.2%`，中位深度 `2981 mm` | ✅ 同尺寸对齐 |
-| **USB 带宽状态** | **发现降级**：R258 当前枚举在 `1-2.2.4`（**USB 2.0 `480 Mbps`**），导致配准深度帧率被压至 **`6.01 Hz`**（彩图 `14.83 Hz`） | ⚠️ 需现场换回 USB 3.0（5000 Mbps） |
-| **D435i 红外串扰核查** | `maritime-platform/realsense_publisher.py` 仅通过 `v4l2` 读取 D435i 的 RGB 流（`yuyv422 1280×720@15`），**未开启深度流及红外散斑投射器** | ✅ 无红外串扰，无需停监控流 |
-| **N0｜原导航基线与负载** | `/odom` `9.99 Hz`、`/lio/odom` `9.95 Hz`；`MemAvailable: 5.7 GiB`，**`Swap 已用 5.5 GiB / 7.5 GiB`**，`load average: 9.46`（8 核） | ⚠️ 负载与 Swap 偏高，验证优先测端侧 YOLOv7 路线 |
-| **T1｜驱动待整改 2 项** | ① `inudev_ros_nodelet.launch:93` 仍在发布 `/map -> /camera_link` 静态 TF；② `InuRosParams.yaml` 的 `DPEConfigDir` 仍指向跨代 `nu4000c0/`（而 `/opt/Inuitive/InuDev/config/Presets/nu4100/` 存在原生预设） | 🔧 待授权执行 T1 整改 |
+| **T0｜R258 通道 `8` 彩色观测** | `RGBChannel: 8` 下 `/camera/color/image_raw` 观测到 `1280×720 rgb8`，`max\|R-G\|=196, max\|G-B\|=117`（非三通道相等的灰度图），可作为彩色主线继续推进 | 🟡 **部分通过**（色卡响应、RGB/BGR 顺序、物理镜头来源待补证） |
+| **R258 配准深度观测** | `DepthRegistarionChannel: 8` 下 `/camera/aligned_depth_to_color/image_raw` 观测到 `1280×720 mono16`，有效率 `61.2%`，中位值 `2981 mm` | 🟡 **尺寸一致，几何配准待验收**（目标光学系 Z 定义、完整 `K/D/R/P`、边缘重投影与时间配对残差待验证） |
+| **USB 2.0 链路与深度 `6.01 Hz`** | 当前枚举在 `1-2.2.4`（`480 Mbps` USB 2.0），彩图 `14.831 Hz`、配准深度 `6.013 Hz` | ⚠️ **首要排查对象（尚未归因）**：需在保持其他参数不变的前提下换插 USB 3.0（`5000 Mbps`）做单变量对照复测 |
+| **D435i 占用与红外状态** | 已检查的 `maritime-platform/realsense_publisher.py` 仅通过 `v4l2` 拉取 `/dev/video4` RGB（`yuyv422 1280×720@15`），未显示启动深度流 | 🟡 **投射器状态与串扰待确认**：未实测红外发射状态；若后续保留监控流，须在 N0/N1/N2 中统一该背景负载 |
+| **N0｜系统负载与原导航** | 快照时存在 R258 运行与 D435i 监控：`/odom` `9.993 Hz`、`/lio/odom` `9.951 Hz`；`MemAvailable: 5.7 GiB`、`Swap: 5.5/7.5 GiB`、`load: 9.46` | 🟡 **N0 尚未建立**：缺纯原导航基线、Super-LIO/控制 P99 延迟、持续换页率、以及 **`/livox/lidar` 频率与逐点时间实测** |
+| **T1｜驱动待整改项** | ① `inudev_ros_nodelet.launch:93` 仍在发 `/map -> /camera_link`；② `InuRosParams.yaml` 的 `DPEConfigDir` 指向跨代 `nu4000c0/`；③ 需核查缓存隔离、流裁切、光学 frame 与冷启动稳定性 | 🔧 待执行限定范围 T1 整改 |
 
 ---
 
-## 2. 原始实测数据留底
+## 2. 原始只读快照数据留底
 
-### 2.1 系统与资源（N0 快照）
-- **CPU / 负载**：8 核 ARM，`load average: 9.46, 9.03, 8.87`
+### 2.1 系统资源（含 R258 与 D435i RGB 监控运行态）
+- **CPU / 负载**：8 核 ARM，`load average: 9.46, 9.03, 8.87`（含可运行与等待任务，需后续补 CPU 利用率与持续 swap-in/out 统计）
 - **内存**：`15Gi total` / `8.9Gi used` / `5.7Gi available`；`Swap: 7.5Gi total, 5.5Gi used`
 - **USB 拓扑**：
   - `1-2.2.4`：`2959:4100`（NU4100 / R258）— **`480 Mbps`（USB 2.0）**
   - `2-3`：`8086:0b3a`（RealSense D435i）— **`5000 Mbps`（USB 3.0）**
 
 ### 2.2 ROS1 话题、时钟与实时 TF
-- **时钟对齐**：`ros_now - sys_time = -0.000070 s`（系统壁钟同步）
-- **实时 TF 边**：
-  - `/map -> /camera_link`（来自 `inudev_ros_nodelet.launch:93` 的 `link_broadcaster`，T1 需移除）
-  - `map -> base_link`（来自现有定位链路）
-- **话题频率与状态**：
+- **系统时钟比对**：`ros_now - sys_time = -0.000070 s`（仅说明该时刻 ROS 时间与系统壁钟一致，不代表传感器采样时钟已同步）
+- **实时 TF 边**：`/map -> /camera_link`（来自 `inudev_ros_nodelet.launch:93`）、`map -> base_link`
+- **话题采样**：
   - `/odom`：`9.993 Hz`，`frame_id: map`（`now - stamp ≈ 0.031 s`）
   - `/lio/odom`：`9.951 Hz`，`frame_id: map`（`now - stamp ≈ 0.021 s`）
+  - `/livox/lidar`：**本次未测出**（因未 source `livox_ros_driver2` 工作空间，下一轮补测频率、点数、`timebase` 与 `offset_time`）
   - `/camera/color/image_raw`：`14.831 Hz`，`1280×720 rgb8`，`max|R-G|=196, max|G-B|=117`
   - `/camera/aligned_depth_to_color/image_raw`：`6.013 Hz`，`1280×720 mono16`，有效率 `61.2%`
-  - `/camera/color/camera_info`：`1280×720`，`fx=576.0, cx=640.0, cy=380.8, D=[0,0,0,0]`（已校正无畸变）
+  - `/camera/color/camera_info`：`1280×720`，`fx=576.0, cx=640.0, cy=380.8, D=[0,0,0,0]`（发布畸变系数为零，完整 `K/D/R/P` 待核查）
 
-### 2.3 当前 `InuRosParams.yaml` 生效关键项快照
+### 2.3 `InuRosParams.yaml` 文件内容快照（运行值待 `rosparam dump` 交叉核对）
 ```yaml
 FPS: 15
 Resolution: 3
@@ -53,16 +52,20 @@ RGBResolution: 3
 RGBOutputFormat: 4
 ObjectDetectionType: "SSD"
 DPESetting: true
-DPEConfigDir: "/opt/Inuitive/InuDev/config/Presets/nu4000c0/"   # 需改为 nu4100/
+DPEConfigDir: "/opt/Inuitive/InuDev/config/Presets/nu4000c0/"
 DPEConfigFile: "DPE_Active_Near_Floor.xml"
 ```
 
 ---
 
-## 3. 下一步行动建议（T1 整改 → 三包代码落地）
+## 3. 双边确认的下一步并行执行计划
 
-1. **现场硬件动作**：将 R258 换插至 USB 3.0 直连口，确认 `speed=5000Mbps` 后复测配准深度帧率（预期从 `6.01 Hz` 恢复至 `~15 Hz`）。
-2. **T1 最小整改（仅改 R258 专属配置）**：
-   - 将 `DPEConfigDir` 从 `nu4000c0/` 改为 `nu4100/`，核对 `inuservice` 日志确认加载 `nu4100/DPE_Active_Near_Floor.xml`（并与 `DPESetting: false` 做短时对比）；
-   - 注释 `inudev_ros_nodelet.launch:93` 的 `/map -> /camera_link` 静态 TF，并给 R258 分配独立 `nodelet_manager` 名（如 `r258_nodelet_manager`）。
-3. **基于实测契约开工写三包代码**：由于 `1280×720` 真彩 + 同尺寸配准深度 + 无畸变内参已完全实证，T1 整改复核后即可在仓库 `src/` 下正式实现 `g1_perception_msgs` 与支路 2B 独立几何基线。
+1. **实机侧（限定范围 T1 整改 + 受控复测 + 前置补证）**：
+   - 保持通道 `8`，先留存 `rosparam dump` 运行值快照；
+   - 配合现场换插 USB 3.0（确认 `5000 Mbps`），**保持其他参数不变**单变量复测深度帧率与帧间间隔；
+   - 先将 `DPESetting` 设为 `false` 建立基线，再以 `inuservice` 日志确认 `nu4100/DPE_Active_Near_Floor.xml` 加载情况做 A/B 对比；
+   - 移除 `inudev_ros_nodelet.launch:93` 默认 `/map -> /camera_link` 与无关 GUI，改用独立 `r258_nodelet_manager`（无实测外参前不发布猜测挂接 TF）；
+   - 同步补测 `/livox/lidar` 频率与逐点时间、T0 色卡/RGB-BGR 顺序、D435i 红外状态、以及 R258 安装地面可见视场。
+2. **代码侧（离线可编译框架先行，不提前冻结需实测参数）**：
+   - 在 `src/g1_perception_msgs/` 落地完整消息草案（含 `source_frame_id`、`session_id`、`distance_3d_m`/`distance_xy_m`、有效期与负载上限）；
+   - 在 `src/g1_perception_fusion/` 落地支路 2B 独立几何基线的可编译 C++ 算法骨架与合成数据单测（输入校验、有界队列、无效深度过滤、参数化体素采样、超龄拒绝与故障状态）；真实反投影、地面过滤阈值与 LiDAR 融合联调严格等待上述实测证据闭合后启用。

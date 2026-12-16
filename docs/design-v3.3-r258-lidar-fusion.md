@@ -21,7 +21,7 @@
 - **双层可插拔框架**：
   1. **系统级可插拔**：视觉驱动（独立 `r258_nodelet_manager`）＋融合节点＋独立可视化进程封装为独立 ROS1 工程包，一键启停；停止或拔掉相机时，原纯雷达导航接口完全独立。
   2. **几何基线与语义前端解耦**：将 **支路 2B（无类别稀疏深度几何补盲）** 确立为不依赖任何语义模型的**独立几何旁路基线**；语义前端（前端 A / 前端 B）作为**受控重启、配置级可替换、互斥启用**的语义增强层（launch 参数单选，切前端须连带停掉端侧 CNN 本体，严禁双前端同开）——**前端 A（R258 端侧 `YOLOV7`）补丁并验证源帧对应后优先实测，不达标则配置级切前端 B（Orin TensorRT `YOLOv8n-seg`）**，后端融合与可视化零改动。
-- **主测视觉**：芯明 **R258**（模组 `M4.51L` / 芯片 `NU4100A0`）。即使 T0 最终确认其通道 4 仅输出灰度图，也按 **灰度双分支策略** 继续主测 R258，不切换主测对象。
+- **主测视觉**：芯明 **R258**（模组 `M4.51L` / 芯片 `NU4100A0`）。基于 2026-12-16 实机快照，当前工作主线为 **`RGBChannel: 8` + `DepthRegistarionChannel: 8`**（已观测到 `1280×720 rgb8` 非灰度彩色与同尺寸深度）；历史通道 4 灰度排查保留为故障回退分支。
 - **机载原配相机处理**：G1 头部原生 **Intel RealSense D435i** 在主测 R258 期间保持**完全停流与关闭红外投射器**（防止 USB `Bus 002` 争抢及红外散斑串扰），仅保留用于后续可选的红外串扰对照（IR-0/1/2）与横向评测。
 - **主几何与定位**：保留 **Livox MID-360 + Super-LIO**，第一期**不引入 FAST-LIVO2**（不重构主定位）、**不引入学习式 BEV**（算力/数据成本过高）。
 - **融合与可视化**：借鉴 **LV-DOT**（目标级多传感器关联＋3D 多目标跟踪）与 **PointPainting**（点云投影语义赋值），并增加**不依赖 YOLO 类别的稀疏深度几何补盲支路**；提供按需订阅的 **2D 语义+距离叠加图** 与 **RViz 3D 语义着色点云 + 3D 框/距离/速度浮标**。
@@ -44,7 +44,7 @@
 
 | 传感器角色 | 硬件型号 / 芯片 / 标识 | 接口与实测状态 | SDK / 驱动与版本 | 现有/目标 ROS1 话题与消息类型 |
 |---|---|---|---|---|
-| **主测视觉相机** | **芯明 XINMING R258**<br>模组：`M4.51L`<br>芯片：Inuitive `NU4100A0`<br>SN：`409201G262600025` | USB 3.0 Type-C（`2959:4100`）<br>实测：`Bus 002 Device 009`（`2-2.2.4`），**`5000 Mbps`**<br>供电：5V/1.5A（≤4.5W），线长 ≤1.5 m | **InuDev SDK `4.36.0016.06`**（armv8/gcc-7.3，`/opt/Inuitive/InuDev`）<br>服务：`inuservice`（systemd active）<br>ROS1 驱动：`inudev_ros_nodelet`（`~/xm/ros/ros1-main`，已打 4.36 `CHoleFillFilterParams` 补丁） | `/camera/color/image_raw`（`Image`, `rgb8`）<br>`/camera/color/camera_info`（`CameraInfo`）<br>`/camera/aligned_depth_to_color/image_raw`（`Image`, `mono16`, 单位 mm）<br>（关闭 `/depth/depth2pc` 全量点云） |
+| **主测视觉相机** | **芯明 XINMING R258**<br>模组：`M4.51L`<br>芯片：Inuitive `NU4100A0`<br>SN：`409201G262600025` | USB 3.0 Type-C（`2959:4100`）<br>历史（12-15）：`2-2.2.4` `5000 Mbps`；**当前快照（12-16）**：`1-2.2.4` **`480 Mbps`（USB 2.0，需换回 USB3）**<br>供电：5V/1.5A（≤4.5W），线长 ≤1.5 m | **InuDev SDK `4.36.0016.06`**（armv8/gcc-7.3，`/opt/Inuitive/InuDev`）<br>服务：`inuservice`（systemd active）<br>ROS1 驱动：`inudev_ros_nodelet`（`~/xm/ros/ros1-main`，已打 4.36 `CHoleFillFilterParams` 补丁） | `/camera/color/image_raw`（`Image`, `rgb8`, 通道 `8`）<br>`/camera/color/camera_info`（`CameraInfo`）<br>`/camera/aligned_depth_to_color/image_raw`（`Image`, `mono16`, 配准目标通道 `8`）<br>（禁用 `/depth/depth2pc` 全量点云） |
 | **主几何激光雷达** | **Livox MID-360**（内置 IMU） | 以太网直连 | `livox_ros_driver2`（节点 `/livox_lidar_publisher2`） | `/livox/lidar`（`livox_ros_driver2/CustomMsg`，含逐点 `timebase + offset_time`）<br>`/livox/imu`（`sensor_msgs/Imu`） |
 | **机载原配相机（本期停流）** | **Intel RealSense D435i**<br>基线 50 mm，深度全局/RGB 卷帘 | USB 3.0（`8086:0b3a`）<br>实测：`Bus 002 Device 003`（`2-3`），**`5000 Mbps`** | `librealsense2 2.50.0` + `ros-noetic-realsense2-camera`（已预装） | **主测 R258 期间保持停流**，确认无进程占用且红外投射器关闭 |
 | **现有定位与导航** | Super-LIO + 规划控制栈 | ROS1 内部话题 | `/relocation_node`、`/service_planner_node`、`/g1_locomotion_node` | `/odom`（`nav_msgs/Odometry`, `frame_id: "map"`, `child_frame_id: "base_link"`）<br>`/lio/odom`（`nav_msgs/Odometry`, `frame_id: "map"`）<br>`/navigation/obstacles_3d`（`sensor_msgs/PointCloud2`） |
@@ -62,7 +62,7 @@
 | 快门与 IMU | 规格书标称深度/RGB 均为全局快门（T3 实测确认通道 4 实际快门）；内置 6 轴 IMU（本期禁用） |
 | 标定缓存目录 | `/opt/Inuitive/InuDev/config/InuSensors/409201G262600025/temperature_low/{Full,Binning,VerticalBinning}/NU4K/SystemParameters.yml` |
 | 标定档位（IR / RGB） | **Full**：IR `1080×720`（fc 540/510）、RGB `1280×720`（fc 576, cc 640.03/380.83）<br>**Binning**：IR `544×360`（fc 272/255）、RGB `640×480`（fc 381.46, cc 326.39/254.33）<br>**VerticalBinning**：IR `1080×360`、RGB `1280×360` |
-| `InuModelDB.csv` 模组定义 | `M4.51L,NU4100A0`：RGB 通道明确为 **`4:RGB`**；内置 DPE 预设为 `DPE_Active_Common.xml`；具备 `Sout_cnn_0` / `cnn_sensor_0` 端侧 AI 通道（对应 `inudev_cnn_4100`，用于前端 A 优先实测，详见 §7.3） |
+| `InuModelDB.csv` 模组定义 | `M4.51L,NU4100A0`：文件中原始记载为 `4:RGB,8,4`（实机当前运行 `RGBChannel: 8` 出非灰度彩色，文件字段与运行通道编号的对应关系留待核对）；内置 DPE 预设为 `DPE_Active_Common.xml`；具备 `Sout_cnn_0` / `cnn_sensor_0` 端侧 AI 通道（对应 `inudev_cnn_4100`，用于前端 A 优先实测，详见 §7.3） |
 
 ### 3.2 InuDev SDK 4.36 分层架构与驱动选型
 
@@ -131,25 +131,25 @@ IP_Address: "127.0.0.1"
 Device_ID: ""
 FPS: 15                          # 15 FPS 起测，稳定后再压测 30 FPS
 
-# 低带宽匹配起测档位（以 SDK 4.36 实测枚举组合为准）
-Resolution: 1                    # 1 = Binning
+# 当前实测工作档位（1280x720，通道 8；原 640x480 Binning 保留为低带宽候选档位）
+Resolution: 3                    # 3 = Full
 DepthChannel: -1
-DepthResolution: 1               # 1 = Binning (544x360)
+DepthResolution: 1               # 1 = Binning
 DepthOutputFormat: 0             # 0 = Depth (mm, mono16)
 DepthPostProcessing: 255         # SDK 默认推荐后处理
-DepthRegistarionChannel: 4       # 【必改】保留官方拼写 Registarion，配准到通道 4 (RGB)
+DepthRegistarionChannel: 8       # 【当前工作通道】保留官方拼写 Registarion，配准到通道 8 (RGB)
 DepthConfidence: 0
 DepthScale: 1                    # 1 = 1 mm
 
-RGBChannel: 4                    # M4.51L 的通道 4
-RGBResolution: 1                 # 起测优先 1 (640x480)；高清需求时再压测 3 (1280x720)
-RGBOutputFormat: 4               # 4 = eBGR（驱动内部转为 ROS rgb8 发布；T0 确认格式转换契约）
+RGBChannel: 8                    # 当前实测非灰度彩色通道（与 InuModelDB.csv 第 18 列 8 对应）
+RGBResolution: 3                 # 3 = Full (1280x720)；低带宽候选为 1 (640x480)
+RGBOutputFormat: 4               # 4 = eBGR（驱动内部转为 ROS rgb8 发布；T0 补证 RGB/BGR 顺序）
 RGBPostProcessing: 0
 RGBRegistrationChannel: -1
 
 PointCloudFormat: 0
-PointCloudRegistrationChannel: 4
-DPESetting: false                # 【必改】禁止未经验证加载 nu4000c0 跨代 XML；T1 日志确认实际加载的 DPE 配置
+PointCloudRegistrationChannel: 8 # 与 RGB 通道保持一致；全量点云通过无订阅不启流 + 禁止默认订阅禁用
+DPESetting: false                # 【T1 先建基线】先设 false 日志核实默认加载项，再与 nu4100/DPE_Active_Near_Floor.xml 做 A/B 对比
 ```
 
 - **格式转换、配准 Z 定义与备用重投影契约（R3）**：
@@ -157,10 +157,9 @@ DPESetting: false                # 【必改】禁止未经验证加载 nu4000c0
   - 开启 `DepthRegistarionChannel: 4` 后，必须实机确认并冻结：① 配准深度值究竟是**目标 RGB 光学系轴向深度 Z** 还是原深度相机 Z；② 对应图像是畸变图还是校正图（决定使用哪套 `K/D/R/P`）；③ 无效值/饱和值/空洞填充规则；④ 同尺寸、同内参且 `frame_id` 统一为 `g1_r258_rgb_optical_frame`。
   - **备用重投影路径（消除 §5.1/§5.2 冲突）**：若 SDK 配准经 T2 验证不达标，则显式将驱动切回**原始未配准深度流**（`DepthRegistarionChannel: -1`），由融合节点读取原始深度＋真实标定内外参执行带 Z-buffer 遮挡处理的重投影；**严禁对已配准深度重复配准，严禁简单 resize**。
 - **SDK/C++ 生命周期与 ABI 窄范围审计（R7）**：T1/T3 编码前核查回调缓冲区所有权（回调返回后是否被复用）、停流/断连与回调的并发析构顺序、gcc-7.3 SDK 动态库与 C++17 应用的 `libstdc++`/OpenCV ABI 兼容性；仅隔离 R258 专属缓存文件，不清空影响其他相机的共享 `~/.ros/camera_info` 目录。
-- **未压缩应用层带宽精确估算（`640×480 @ 15 FPS`）**：
-  - 通道 4 图像（`rgb8`, 3 B/px）：$640 \times 480 \times 3 \times 15 = \mathbf{13.82\text{ MB/s}}$
-  - 配准深度（`mono16`, 2 B/px）：$640 \times 480 \times 2 \times 15 = \mathbf{9.22\text{ MB/s}}$
-  - **两路合计：约 `23.04 MB/s`**（不含 USB 协议开销与 ROS 拷贝）。
+- **未压缩应用层有效载荷带宽（十进制 MB，不含 USB 协议与 ROS 序列化，不可直接等同 USB 线上流量）**：
+  - **当前 `1280×720 @ 15 FPS` 档**：RGB8 `41.472 MB/s` + 配准深度 `27.648 MB/s` = **`69.120 MB/s`（约 `552.96 Mbps`）**（按 12-16 实测 `14.831 / 6.013 Hz` 合计约 `52.10 MB/s`）；
+  - **低带宽候选 `640×480 @ 15 FPS` 档**：RGB8 `13.824 MB/s` + 配准深度 `9.216 MB/s` = **`23.040 MB/s`**。
 - **配置生效核对（T1 必做）**：节点启动后必须依次核对 **YAML 文件 → ROS 参数服务器（`rosparam dump`）→ `dynamic_reconfigure` → `inuservice` 日志中的 SDK 实际生效值**，并保存配置快照归档。
 
 ### 5.2 四项必改整改项
@@ -225,8 +224,8 @@ g1_vision_fusion_ws/src/
 ├── g1_perception_msgs/                 # 帧级统一语义/融合消息包（解耦前端与后端）
 │   └── msg/
 │       ├── SemanticObject2D.msg        # class_id, label, score, RegionOfInterest bbox, mask_encoding (NONE/RAW8), mask_data (仅 bbox 局部)
-│       ├── SemanticFrame2D.msg         # Header(采集曝光时间戳), image_width, image_height, source_id, SemanticObject2D[] objects
-│       ├── TrackedObject3D.msg         # id, label, pose, size, velocity, distance, source, is_valid
+│       ├── SemanticFrame2D.msg         # Header(采集曝光时间戳), source_frame_id, session_id, image_width, image_height, optical_frame_id, source_id, SemanticObject2D[] objects
+│       ├── TrackedObject3D.msg         # Header, id, label, pose, size, velocity, distance_3d_m, distance_xy_m, obs_age_ms, valid_until, source, is_valid
 │       └── TrackedObject3DArray.msg
 ├── g1_vision_frontends/                # 【可插拔前端层】launch 互斥单选，输出同一 /perception/semantic_2d
 │   ├── r258_onboard_adapter_node       # 前端 A（补丁后优先实测）：适配 R258 端侧 YOLOV7 (/vision_msgs/Detections) + 统一类别映射
@@ -283,7 +282,7 @@ MID-360 (CustomMsg) ────────→ [3. 逐点去畸变与外参投�
   2. 每帧回调更新外层 `mObjects.header.stamp`（原厂仅在构造函数赋过一次值！），时间戳必须追溯至 `iFrame->Timestamp` 对应的源图像采集时刻；
   3. 保留 `iFrame->FrameIndex` 用于帧号核对，并把 `it->Confidence` 写入 `results[0].score`（原厂丢弃了置信度，并把 `ClassID` 塞进了 `frame_id`）；
   4. T3 实测核定 `ClosedRectTopLeft/Size` 坐标系（归一化 vs 像素），由 `r258_onboard_adapter_node` 统一换算到目标参考图像像素坐标。
-- **自动切前端 B 条件**：若 T3 实机三路并发（通道 4 + 配准深度 + 端侧 `YOLOV7`）出现掉帧 > 20%、延迟超标或时间戳无法与配准深度对齐，则直接配置级切至 **前端 B（Orin TensorRT 8.5.2 FP16 `YOLOv8n-seg`，静态 `640×640` letterbox, Batch=1）**，后端融合与可视化零改动。
+- **自动切前端 B 条件**：若 T3 实机三路并发（通道 8 + 配准深度 + 端侧 `YOLOV7`）出现掉帧 > 20%、推理延迟超标，或**端侧检测结果与通道 8 源帧无法建立稳定对应关系**，则配置级受控重启切至 **前端 B（Orin TensorRT 8.5.2 FP16 `YOLOv8n-seg`，静态 `640×640` letterbox, Batch=1）**，并同步停掉端侧 CNN 本体。注：若问题出在 RGB–Depth 或跨传感器时钟同步本身，切换前端 B 无法修复，须独立解决传感器同步。
 
 ### 7.4 语义失效契约（严禁过期/错误语义参与融合）
 
@@ -304,7 +303,7 @@ MID-360 (CustomMsg) ────────→ [3. 逐点去畸变与外参投�
 | 可视化话题 | 消息类型与限频 | 查看工具 | 呈现内容 |
 |---|---|---|---|
 | `/perception/debug_image` | `sensor_msgs/Image`（`rgb8`, **≤ 5 Hz**，缩放后绘制） | `rqt_image_view` / RViz Image | R258 原图叠加 **语义分割 Mask（前端 B）或检测框（前端 A）+ 类别名 + 融合距离（如 `person 2.35m`）+ 速度** |
-| `/perception/semantic_cloud` | `sensor_msgs/PointCloud2`（`XYZRGB`, **≤ 2 Hz**，先降采样再着色） | RViz（Color Transformer: `RGB8`） | MID-360 降采样点云＋R258 近场补盲点按语义类别着色，直观看到 **3D 语义分割点云**（严禁复制整帧雷达点云展示） |
+| `/perception/semantic_cloud` | `sensor_msgs/PointCloud2`（`XYZRGB`, **≤ 2 Hz**，先降采样再着色） | RViz（Color Transformer: `RGB8`） | MID-360 降采样点云＋R258 近场补盲点按语义类别着色（前端 A 为**框约束语义着色**，前端 B 为结合深度遮挡的**实例 Mask 语义着色**，严禁复制整帧雷达点云展示） |
 | `/perception/markers` | `visualization_msgs/MarkerArray`（≤ 5 Hz） | RViz MarkerArray | 每个融合目标的 **3D 包围盒 + 顶部悬浮文字（类别 / 精确距离 m / 速度 m/s / 观测来源）+ 运动速度箭头** |
 
 ### 7.6 融合决策规则与只读导航边界
@@ -340,9 +339,9 @@ MID-360 (CustomMsg) ────────→ [3. 逐点去畸变与外参投�
 ### 8.2 独立看门狗与无矛盾故障降级状态机（R10）
 
 - **独立健康监控**：看门狗必须独立于融合与推理进程（融合进程崩溃退出时无法由自身发 `DEGRADED/FAULT`，须由独立看门狗/消费端消息过期机制接管，并清理残留 Marker 与缓存）。
-- **拆分检测窗口与执行时间（消除 200 ms 数学冲突）**：
-  - **故障检测窗口**：图像/深度/融合心跳超龄 **> 150 ms**（或 TF 失效、里程计跳变未恢复、进程退出、`MemAvailable < 1.5 GiB`）判定为故障；
-  - **降级执行时间**：故障判定后 **≤ 50 ms** 内完成失效切换（**从实际断流/崩溃时刻到完成降级总耗时 ≤ 200 ms**）；
+- **与运行帧率绑定的故障检测窗口（R10）**：
+  - 在目标 **USB3 15 Hz**（帧周期 ~67 ms）工作态下，故障检测窗口设为 **> 150 ms**（≥ 2.2 帧），降级执行时间 **≤ 50 ms**（含轮询/调度余量，总降级耗时目标 ≤ 200 ms）；
+  - 若处于低频运行态（例如当前 USB2 下深度 6.01 Hz，帧周期 ~166 ms），**不得硬套 150 ms 阈值**，须按 `max(150 ms, 2.5 × 目标帧周期)` 配置并在 USB3 复测达标后再锁定 150 ms 窗口。
   - **动作区分**：P0 旁路阶段由看门狗标记 `FAULT` 并清空残留可视化；P2 仲裁阶段立即切回纯 MID-360 障碍流，严禁沿用陈旧视觉障碍，待连续 10 帧健康后平滑恢复。
 
 ---
