@@ -1,0 +1,7 @@
+#include "g1_vision_frontends/bbox_depth_estimator.hpp"
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+using namespace g1_vision_frontends;
+void req(bool b,const char*m){if(!b)throw std::runtime_error(m);}
+int main(int argc,char**argv){try{Config c;c.stride_px=1;c.roi_margin_ratio=0;c.min_valid_points=1;c.min_valid_ratio=0;std::vector<uint16_t>d(100,1500);for(int y=0;y<10;y++)for(int x=7;x<10;x++)d[y*10+x]=4000;auto a=estimate(d,10,10,{0,0,10,10},c);req(a.has_distance&&a.distance_m==1.5,"foreground cluster");req(!estimate(std::vector<uint16_t>(100),10,10,{0,0,1,1},c).has_distance,"invalid depth");req(estimate(d,10,10,{0,0,1,1},c).box.width==10,"normalized");c.coord_mode="pixel";auto b=estimate(d,10,10,{-4,-4,8,8},c);req(b.box.x==0&&b.box.width==4,"clipping");Image im{10,10,30,std::vector<uint8_t>(300)};req(render(im,{{{-5,-5,20,20},"person",.9,1.5,true}},"f/1/0ms"),"render bounds");if(argc==3&&std::string(argv[1])=="--junit"){std::ofstream f(argv[2]);f<<"<?xml version=\"1.0\" encoding=\"UTF-8\"?><testsuite name=\"bbox_depth_estimator\" tests=\"5\" failures=\"0\" errors=\"0\"><testcase name=\"foreground_cluster\"/><testcase name=\"invalid_depth\"/><testcase name=\"normalized\"/><testcase name=\"clipping\"/><testcase name=\"render_bounds\"/></testsuite>\n";if(!f)throw std::runtime_error("junit output");}else if(argc!=1)throw std::runtime_error("usage");std::cout<<"all tests passed\n";}catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}return 0;}
