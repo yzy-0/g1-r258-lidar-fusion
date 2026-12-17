@@ -52,6 +52,21 @@ class CalibrationTests(unittest.TestCase):
         with patch.dict(sys.modules, {'rosbag': NS(Bag=FakeBag)}):
             return calibration.load_frames('fake.bag', 'livox_frame', **kwargs)
 
+    def test_prior_changes_projection(self):
+        config = {'extrinsics_R': np.eye(3).ravel().tolist(), 'extrinsics_t': [0, 0, 0]}
+        r, t = calibration.read_prior(config)
+        rows = messages(1)
+        rows[1][1].points = [NS(x=0., y=0., z=1.)]
+        self.assertFalse(self.load(rows))
+        self.assertEqual(len(self.load(rows, prior_R=r, prior_t=t)), 1)
+
+    def test_invalid_priors(self):
+        base = {'extrinsics_R': np.eye(3).ravel().tolist(), 'extrinsics_t': [0, 0, 0]}
+        for change in ({'extrinsics_R': np.diag([1., -1., 1.]).ravel().tolist()},
+                       {'extrinsics_t': [0, 0, np.nan]}, {'extrinsics_t': [0, 0]}):
+            with self.assertRaises(ValueError):
+                calibration.read_prior({**base, **change})
+
     def test_bounded_selection(self):
         frames = self.load(messages(), max_frames=3)
         self.assertEqual(len(frames), 3)

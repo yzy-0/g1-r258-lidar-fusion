@@ -89,8 +89,21 @@ def validate_rotation(rotation):
         raise ValueError(f"extrinsics_R is not SO(3): max|R^T R - I|={max_error}, det(R)={determinant}")
 
 
+def read_prior(config):
+    """Validate before removing small rounding errors from a YAML rotation."""
+    if not isinstance(config, dict):
+        raise ValueError("expected an extrinsics mapping")
+    rotation = np.asarray(config["extrinsics_R"], dtype=float).reshape(3, 3)
+    translation = np.asarray(config["extrinsics_t"], dtype=float)
+    validate_rotation(rotation)
+    if translation.shape != (3,) or not np.isfinite(translation).all():
+        raise ValueError("extrinsics_t must contain three finite numbers")
+    u, _, vt = np.linalg.svd(rotation)
+    return u @ vt, translation
+
+
 def load_frames(path, lidar_frame_id, sync_tol_s=0.10, max_points_per_frame=1500,
-                max_frames=15):
+                max_frames=15, *, prior_R=CAD_R, prior_t=CAD_T):
     """Select timestamps first, then decode only a bounded set of paired frames."""
     import rosbag
 
@@ -159,7 +172,7 @@ def load_frames(path, lidar_frame_id, sync_tol_s=0.10, max_points_per_frame=1500
         if not pts.size:
             continue
         depth_m = depth_buf[depth_index]
-        cam0 = pts @ CAD_R.T + CAD_T
+        cam0 = pts @ prior_R.T + prior_t
         z0 = cam0[:, 2]
         keep = (z0 > 0.25) & (z0 < 8.5)
         if not np.any(keep):
@@ -242,7 +255,8 @@ def huber_cost(res, valid, delta=0.05):
     return float(np.mean(0.5 * quad * quad + delta * lin))
 
 
-def optimize_pose(R_init, t_init, samples, huber_delta=0.05, max_iters=60):
+def optimize_pose(R_init, t_init, samples, huber_delta=0.05, max_iters=60, *,
+                  prior_R=CAD_R, prior_t=CAD_T):
     """Damped Gauss-Newton (Levenberg-Marquardt) with Huber IRLS on SO(3) x R^3."""
     R = R_init.copy()
     t = t_init.copy()
@@ -293,7 +307,7 @@ def optimize_pose(R_init, t_init, samples, huber_delta=0.05, max_iters=60):
             R_cand = rotvec_to_matrix(step[:3]) @ R
             t_cand = t + step[3:]
             # Keep within +/- 15 deg and +/- 0.25 m of CAD prior.
-            if rotation_angle_rad(R_cand, CAD_R) > np.deg2rad(15.0) or np.linalg.norm(t_cand - CAD_T) > 0.25:
+            if rotation_angle_rad(R_cand, prior_R) > np.deg2rad(15.0) or np.linalg.norm(t_cand - prior_t) > 0.25:
                 lam *= 5.0
                 continue
             rc, vc = eval_residuals(R_cand, t_cand, samples)
@@ -317,7 +331,7 @@ def main():
     )
     parser.add_argument("--bags", nargs="+", required=True, help="One or more ROS1 bag files")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
-                        help="YAML containing lidar_frame_id (default: %(default)s)")
+                        help="YAML with lidar_frame_id, extrinsics_R and extrinsics_t (default: %(default)s)")
     parser.add_argument("--lidar-frame-id", help="Override the expected lidar_frame_id from YAML")
     parser.add_argument(
         "--holdout-last",
@@ -339,14 +353,12 @@ def main():
     bag_paths = [Path(path).resolve() for path in args.bags]
     if args.holdout_last and (len(bag_paths) < 2 or bag_paths[-1] in bag_paths[:-1]):
         parser.error("--holdout-last requires a separate final bag absent from training paths")
-    lidar_frame_id = args.lidar_frame_id
-    if lidar_frame_id is None:
-        try:
-            with args.config.open(encoding="utf-8") as stream:
-                config = yaml.safe_load(stream)
-        except (OSError, yaml.YAMLError) as exc:
-            parser.error(f"cannot read {args.config}: {exc}")
-        lidar_frame_id = config.get("lidar_frame_id") if isinstance(config, dict) else None
+    try:
+        config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+        prior_R, prior_t = read_prior(config)
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        parser.error(f"cannot load extrinsics from {args.config}: {exc}")
+    lidar_frame_id = args.lidar_frame_id if args.lidar_frame_id is not None else config.get("lidar_frame_id")
     if not isinstance(lidar_frame_id, str) or not lidar_frame_id.strip():
         parser.error("lidar_frame_id must be a nonempty string")
 
@@ -354,7 +366,7 @@ def main():
     for path in args.bags:
         try:
             fr = load_frames(path, lidar_frame_id, sync_tol_s=args.sync_tol,
-                             max_frames=args.max_frames_per_bag)
+                             max_frames=args.max_frames_per_bag, prior_R=prior_R, prior_t=prior_t)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         if len(fr) > args.max_frames_per_bag:
@@ -378,20 +390,20 @@ def main():
     if not train or not test:
         raise SystemExit("Need nonempty optimization and independent test splits")
 
-    cad_res, cad_val = eval_residuals(CAD_R, CAD_T, test)
+    cad_res, cad_val = eval_residuals(prior_R, prior_t, test)
     cad_abs = np.abs(cad_res[cad_val]) if np.any(cad_val) else np.array([np.inf])
 
-    starts = [(CAD_R.copy(), CAD_T.copy())]
+    starts = [(prior_R.copy(), prior_t.copy())]
     rng = random.Random(258)
     for _ in range(2):
         axis = np.array([rng.uniform(-1.0, 1.0) for _ in range(3)], dtype=float)
         axis /= np.linalg.norm(axis)
         angle_rad = np.deg2rad(rng.uniform(-3.0, 3.0))
-        R_p = rotvec_to_matrix(axis * angle_rad) @ CAD_R
-        t_p = CAD_T + np.array([rng.uniform(-0.05, 0.05) for _ in range(3)], dtype=float)
+        R_p = rotvec_to_matrix(axis * angle_rad) @ prior_R
+        t_p = prior_t + np.array([rng.uniform(-0.05, 0.05) for _ in range(3)], dtype=float)
         starts.append((R_p, t_p))
 
-    fits = [optimize_pose(R_i, t_i, train) for R_i, t_i in starts]
+    fits = [optimize_pose(R_i, t_i, train, prior_R=prior_R, prior_t=prior_t) for R_i, t_i in starts]
 
     def train_med(pair):
         r, v = eval_residuals(pair[0], pair[1], train)
