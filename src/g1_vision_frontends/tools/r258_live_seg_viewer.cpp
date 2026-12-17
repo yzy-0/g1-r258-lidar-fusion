@@ -4,20 +4,25 @@
 #include <opencv2/imgproc.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -97,6 +102,88 @@ cv::Vec3b Color(unsigned id) {
               : cv::Vec3b(0, 0, 0);
 }
 
+// Copy and release SDK frames independently of GUI rendering and synchronization.
+// Keep bounded queues of owned pixels so a slow consumer cannot retain SDK buffers.
+class FrameReaders {
+    struct Sample { std::uint64_t time; cv::Mat pixels; };
+    std::atomic<bool> done{false};
+    std::mutex mutex;
+    std::deque<Sample> images, masks;
+    std::exception_ptr error;
+    std::uint64_t dropped = 0;
+    std::thread imageThread, maskThread;
+
+    void Push(std::deque<Sample>& queue, std::uint64_t time, cv::Mat pixels) {
+        if (!time) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        constexpr std::size_t capacity = 8;
+        if (queue.size() == capacity) { queue.pop_front(); ++dropped; }
+        queue.push_back({time, std::move(pixels)});
+    }
+    void Failed() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!error) error = std::current_exception();
+        done = true;
+    }
+public:
+    FrameReaders(const std::shared_ptr<CImageStream>& rgb,
+                 const std::shared_ptr<CCnnAppStream>& cnn, CCnnAppFrame::EOutputType type) {
+        imageThread = std::thread([this, rgb] {
+            try {
+                while (!done) {
+                    std::shared_ptr<const CImageFrame> frame;
+                    if (rgb->GetFrame(frame, kReadTimeoutMs) != eOK || !frame || !frame->Valid || !frame->Timestamp) continue;
+                    const auto width = frame->Width(), height = frame->Height();
+                    if (frame->Format() != eBGR || frame->BytesPerPixel() != 3 || !frame->GetData() ||
+                        !width || !height || width > INT_MAX || height > INT_MAX ||
+                        frame->BufferSize() % height || frame->BufferSize() / height < std::uint64_t(width) * 3)
+                        throw std::runtime_error("Invalid BGR stream layout");
+                    Push(images, frame->Timestamp,
+                         cv::Mat(height, width, CV_8UC3, frame->GetData(), frame->BufferSize() / height).clone());
+                }
+            } catch (...) { Failed(); }
+        });
+        try {
+            maskThread = std::thread([this, cnn, type] {
+                try {
+                    while (!done) {
+                        std::shared_ptr<const CCnnAppFrame> frame;
+                        if (cnn->GetFrame(frame, kReadTimeoutMs) != eOK || !frame) continue;
+                        Push(masks, frame->Timestamp, Mask(*frame, type));
+                    }
+                } catch (...) { Failed(); }
+            });
+        } catch (...) { Finish(); throw; }
+    }
+    void Finish() {
+        done = true;
+        if (imageThread.joinable()) imageThread.join();
+        if (maskThread.joinable()) maskThread.join();
+    }
+    ~FrameReaders() { Finish(); }
+    bool Pair(unsigned syncMs, cv::Mat& image, cv::Mat& mask, std::uint64_t& delta,
+              std::uint64_t& rejected) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (error) std::rethrow_exception(error);
+        rejected += dropped;
+        dropped = 0;
+        while (!images.empty() && !masks.empty()) {
+            const auto rgbTime = images.front().time, maskTime = masks.front().time;
+            delta = rgbTime > maskTime ? rgbTime - maskTime : maskTime - rgbTime;
+            if (delta > std::uint64_t(syncMs) * kNsPerMs) {
+                (rgbTime < maskTime ? images : masks).pop_front();
+                ++rejected;
+                continue;
+            }
+            image = std::move(images.front().pixels);
+            mask = std::move(masks.front().pixels);
+            images.pop_front(); masks.pop_front();
+            return true;
+        }
+        return false;
+    }
+};
+
 struct Views {
     cv::Mat rgb, ids, mask, overlay, legend;
     void Render(const std::map<std::uint32_t, std::string>& labels, const std::string& status) {
@@ -164,53 +251,34 @@ int Run(const Options& options) {
     }
     cv::namedWindow(kWindow, cv::WINDOW_NORMAL);
     std::cout << "R258 viewer started; press q or Esc in the image window to exit" << std::endl;
+    FrameReaders readers(rgb.stream, cnn.stream, type);
     auto lastPair = std::chrono::steady_clock::now();
+    auto lastReport = lastPair;
     double fps = 0;
-    std::uint64_t rgbTime = 0, maskTime = 0, paired = 0, rejected = 0;
+    std::uint64_t delta = 0, paired = 0, rejected = 0;
     cv::Mat image, identifiers, canvas;
     Views views;
     int selected = 3;
     while (!stopping) {
-        if (!rgbTime) {
-            std::shared_ptr<const CImageFrame> frame;
-            if (rgb.stream->GetFrame(frame, kReadTimeoutMs) == eOK && frame && frame->Valid && frame->Timestamp) {
-                const auto width = frame->Width(), height = frame->Height();
-                if (frame->Format() != eBGR || frame->BytesPerPixel() != 3 || !frame->GetData() ||
-                    !width || !height || width > INT_MAX || height > INT_MAX ||
-                    frame->BufferSize() % height || frame->BufferSize() / height < std::uint64_t(width) * 3)
-                    throw std::runtime_error("Invalid BGR stream layout");
-                image = cv::Mat(height, width, CV_8UC3, frame->GetData(), frame->BufferSize() / height).clone();
-                rgbTime = frame->Timestamp;
-            }
-        }
-        if (!maskTime && !stopping) {
-            std::shared_ptr<const CCnnAppFrame> frame;
-            if (cnn.stream->GetFrame(frame, kReadTimeoutMs) == eOK && frame) {
-                identifiers = Mask(*frame, type);
-                maskTime = frame->Timestamp;
-            }
-        }
-        if (rgbTime && maskTime) {
-            const auto delta = rgbTime > maskTime ? rgbTime - maskTime : maskTime - rgbTime;
-            if (delta > std::uint64_t(options.syncMs) * kNsPerMs) {
-                (rgbTime < maskTime ? rgbTime : maskTime) = 0;
-                ++rejected;
-            } else {
-                if (std::int64_t(image.cols) * identifiers.rows != std::int64_t(image.rows) * identifiers.cols)
-                    throw std::runtime_error("RGB/mask aspect ratios differ; refusing to overlay");
-                const auto now = std::chrono::steady_clock::now();
-                fps = 1.0 / std::chrono::duration<double>(now - lastPair).count();
-                lastPair = now;
-                views.rgb = image;
-                views.ids = identifiers;
-                std::ostringstream status;
-                status << options.mode << " | " << std::fixed << std::setprecision(1) << fps << " FPS | dt "
-                       << double(delta)/kNsPerMs << " ms | dropped " << rejected << " | 1 RGB  2 mask  3 overlay  s save  q quit";
-                views.Render(labels, status.str());
-                if (!paired) std::cout << "First synchronized RGB/mask pair; dt="
-                                       << double(delta)/kNsPerMs << " ms" << std::endl;
-                ++paired;
-                rgbTime = maskTime = 0;
+        if (readers.Pair(options.syncMs, image, identifiers, delta, rejected)) {
+            if (std::int64_t(image.cols) * identifiers.rows != std::int64_t(image.rows) * identifiers.cols)
+                throw std::runtime_error("RGB/mask aspect ratios differ; refusing to overlay");
+            const auto now = std::chrono::steady_clock::now();
+            fps = 1.0 / std::chrono::duration<double>(now - lastPair).count();
+            lastPair = now;
+            views.rgb = image;
+            views.ids = identifiers;
+            std::ostringstream status;
+            status << options.mode << " | " << std::fixed << std::setprecision(1) << fps << " FPS | dt "
+                   << double(delta)/kNsPerMs << " ms | dropped " << rejected << " | 1 RGB  2 mask  3 overlay  s save  q quit";
+            views.Render(labels, status.str());
+            if (!paired) std::cout << "First synchronized RGB/mask pair; dt="
+                                   << double(delta)/kNsPerMs << " ms" << std::endl;
+            ++paired;
+            if (now - lastReport >= std::chrono::seconds(5)) {
+                std::cout << "Synchronized pairs=" << paired << " dropped=" << rejected
+                          << " dt_ms=" << double(delta)/kNsPerMs << std::endl;
+                lastReport = now;
             }
         }
         if (paired) {
@@ -238,6 +306,7 @@ int Run(const Options& options) {
         if (!stopping && std::chrono::steady_clock::now() - lastPair > kFrameSilence)
             throw std::runtime_error("No fresh synchronized RGB/mask pair; check timestamps, format and camera ownership");
     }
+    readers.Finish();
     cv::destroyAllWindows();
     std::cout << "R258 viewer stopped; synchronized_pairs=" << paired << std::endl;
     return 0;
