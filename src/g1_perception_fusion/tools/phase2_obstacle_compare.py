@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Compare static target occupancy in MID-360 and recorded geometry supplements.
+
+The independently measured target AABB is in the configured output frame.
+Each LiDAR scan is a trial. Only preceding geometry acquisition timestamps
+within max-age-ms are eligible. Missing geometry remains in the denominator.
+This measures geometric observations, without claiming navigation performance.
+"""
+import argparse
+from bisect import bisect_right
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import yaml
+
+LIDAR = '/livox/lidar'
+GEOM = '/g1_r258_fusion_test/sparse_geom/points'
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config/r258_chest_extrinsics.yaml'
+
+
+def voxel_keys(points, bounds, voxel_m):
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    bounds = np.asarray(bounds, dtype=float).reshape(3, 2)
+    mask = (np.isfinite(points).all(axis=1) & (points >= bounds[:, 0]).all(axis=1)
+            & (points <= bounds[:, 1]).all(axis=1))
+    return {tuple(row) for row in np.floor(points[mask] / voxel_m).astype(np.int64)}
+
+
+def summarize(trials, min_voxels):
+    if not trials:
+        raise ValueError('no LiDAR trials')
+    baseline_misses = sum(len(lidar) < min_voxels for lidar, geom in trials)
+    fused_misses = sum(len(lidar | geom) < min_voxels for lidar, geom in trials)
+    reduction = ((baseline_misses - fused_misses) / baseline_misses
+                 if baseline_misses else None)
+    return {
+        'lidar_trials': len(trials),
+        'lidar_misses': baseline_misses,
+        'supplemented_misses': fused_misses,
+        'lidar_miss_percent': 100.0 * baseline_misses / len(trials),
+        'supplemented_miss_percent': 100.0 * fused_misses / len(trials),
+        'relative_miss_reduction_percent': None if reduction is None else 100.0 * reduction,
+        'target_20_percent_pass': reduction is not None and reduction >= 0.20,
+    }
+
+
+def stamp_ns(message):
+    stamp = message.header.stamp.to_nsec()
+    if stamp <= 0:
+        raise ValueError('missing or zero acquisition timestamp')
+    return stamp
+
+
+def main():
+    import rosbag
+    from sensor_msgs import point_cloud2
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('bag')
+    parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument('--roi', type=float, nargs=6, required=True,
+                        metavar=('XMIN', 'XMAX', 'YMIN', 'YMAX', 'ZMIN', 'ZMAX'))
+    parser.add_argument('--voxel-m', type=float, default=0.05)
+    parser.add_argument('--min-voxels', type=int, default=3)
+    parser.add_argument('--max-age-ms', type=float, default=120.0)
+    parser.add_argument('--geom-topic', default=GEOM)
+    args = parser.parse_args()
+    bounds = np.asarray(args.roi).reshape(3, 2)
+    if (not np.isfinite(bounds).all() or (bounds[:, 0] >= bounds[:, 1]).any()
+            or not np.isfinite(args.voxel_m) or args.voxel_m <= 0 or args.min_voxels < 1
+            or not np.isfinite(args.max_age_ms) or args.max_age_ms < 0):
+        parser.error('finite increasing ROI bounds and positive voxel/min-voxels required')
+    if bounds[2, 0] < 0.05:
+        parser.error('exclude the floor with ROI ZMIN >= 0.05 m')
+    try:
+        config = yaml.safe_load(args.config.read_text(encoding='utf-8'))
+        lidar_topic = config.get('lidar_topic', LIDAR)
+        lidar_frame = config['lidar_frame_id']
+        output_frame = config['output_frame_id']
+        invert = config['output_invert_lidar_yz']
+        z_offset = float(config['output_z_offset_m'])
+        if not isinstance(invert, bool) or not np.isfinite(z_offset):
+            raise ValueError('invalid lidar output transform')
+        lidar_rows, geom_rows = [], []
+        with rosbag.Bag(args.bag) as bag:
+            for topic, msg, _ in bag.read_messages(topics=[lidar_topic, args.geom_topic]):
+                stamp = stamp_ns(msg)
+                if topic == lidar_topic:
+                    if msg.header.frame_id != lidar_frame:
+                        raise ValueError('unexpected LiDAR frame ' + msg.header.frame_id)
+                    points = np.array([(p.x, p.y, p.z) for p in msg.points], dtype=float).reshape(-1, 3)
+                    if invert:
+                        points[:, 1:] *= -1
+                        points[:, 2] += z_offset
+                    lidar_rows.append((stamp, voxel_keys(points, bounds, args.voxel_m)))
+                else:
+                    if msg.header.frame_id != output_frame:
+                        raise ValueError('unexpected geometry frame ' + msg.header.frame_id)
+                    points = list(point_cloud2.read_points(msg, field_names=('x', 'y', 'z'), skip_nans=True))
+                    geom_rows.append((stamp, voxel_keys(points, bounds, args.voxel_m)))
+        if not geom_rows:
+            raise ValueError('no geometry messages in bag')
+        geom_rows.sort(key=lambda row: row[0])
+        geom_stamps = [row[0] for row in geom_rows]
+        trials, used_stamps = [], []
+        missing = 0
+        for stamp, lidar in sorted(lidar_rows):
+            index = bisect_right(geom_stamps, stamp) - 1
+            if index >= 0 and stamp - geom_stamps[index] <= args.max_age_ms * 1000000:
+                geom = geom_rows[index][1]
+                used_stamps.append(geom_stamps[index])
+            else:
+                missing += 1
+                geom = set()
+            trials.append((lidar, geom))
+        report = summarize(trials, args.min_voxels)
+        report.update({
+            'bag': str(Path(args.bag).resolve()), 'roi_xyz_min_max_m': args.roi,
+            'frame': output_frame, 'voxel_m': args.voxel_m, 'min_voxels': args.min_voxels,
+            'max_preceding_geom_age_ms': args.max_age_ms,
+            'missing_geom_trials': missing,
+            'geom_reused_trials': len(used_stamps) - len(set(used_stamps)),
+            'metric': 'static_target_geometric_observation_miss_rate',
+            'limitation': 'CAD output transform and measured ROI uncertainty affect occupancy. '
+                          'Offline acquisition matching does not measure runtime latency or navigation safety. '
+                          'Adjacent trials are correlated. Background false positives are unmeasured.',
+        })
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+        return 0 if report['target_20_percent_pass'] else 1
+    except (OSError, ValueError, KeyError, yaml.YAMLError, rosbag.ROSBagException) as exc:
+        print(f'FAIL {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

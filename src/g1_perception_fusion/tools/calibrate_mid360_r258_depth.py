@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Offline robust MID-360 to R258 depth-camera 6-DoF extrinsic refinement (pure NumPy + rosbag)."""
 import argparse
+from bisect import bisect_left
 import random
 import sys
 from pathlib import Path
 
 import numpy as np
-import rosbag
 import yaml
 
 LIDAR = "/livox/lidar"
@@ -75,7 +75,7 @@ def _msg_stamp(msg, bag_stamp):
     hdr = getattr(msg, "header", None)
     if hdr is not None and hdr.stamp.to_sec() > 0.0:
         return hdr.stamp.to_sec()
-    return bag_stamp.to_sec()
+    raise ValueError("missing or zero acquisition timestamp")
 
 
 def validate_rotation(rotation):
@@ -89,42 +89,76 @@ def validate_rotation(rotation):
         raise ValueError(f"extrinsics_R is not SO(3): max|R^T R - I|={max_error}, det(R)={determinant}")
 
 
-def load_frames(path, lidar_frame_id, sync_tol_s=0.10, max_points_per_frame=1500):
-    """Extract synchronized (lidar_xyz, depth_m, intrinsics) tuples from a rosbag."""
+def load_frames(path, lidar_frame_id, sync_tol_s=0.10, max_points_per_frame=1500,
+                max_frames=15):
+    """Select timestamps first, then decode only a bounded set of paired frames."""
+    import rosbag
+
     latest_info = None
-    lidar_buf = []
-    depth_buf = []
+    info_shape = None
+    lidar_times = []
+    depth_times = []
     with rosbag.Bag(path) as bag:
         for topic, msg, bag_stamp in bag.read_messages(topics=[LIDAR, DEPTH, INFO]):
             t_s = _msg_stamp(msg, bag_stamp)
             if topic == INFO:
                 if msg.K[0] > 0.0 and msg.K[4] > 0.0:
-                    latest_info = np.array([msg.K[0], msg.K[4], msg.K[2], msg.K[5]], dtype=float)
+                    current = np.array([msg.K[0], msg.K[4], msg.K[2], msg.K[5]], dtype=float)
+                    if latest_info is not None and (not np.array_equal(current, latest_info) or
+                                                     info_shape != (msg.height, msg.width)):
+                        raise ValueError(f"{path}: changing CameraInfo is unsupported")
+                    latest_info = current
+                    info_shape = (msg.height, msg.width)
             elif topic == LIDAR:
                 if msg.header.frame_id != lidar_frame_id:
                     raise ValueError(f"{path}: {LIDAR} frame_id {msg.header.frame_id!r}, expected {lidar_frame_id!r}")
-                pts = np.array(
-                    [(p.x, p.y, p.z) for p in msg.points
-                     if np.isfinite(p.x) and np.isfinite(p.y) and np.isfinite(p.z)],
-                    dtype=float,
-                )
-                if pts.size:
-                    lidar_buf.append((t_s, pts))
+                lidar_times.append(t_s)
             elif topic == DEPTH:
-                raw = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.step // 2)
-                depth_m = raw[:, :msg.width].astype(np.float32) * 0.001
-                depth_buf.append((t_s, depth_m))
+                if (msg.encoding not in ("mono16", "16UC1") or msg.is_bigendian or
+                        msg.height <= 0 or msg.width <= 0 or msg.step < msg.width * 2 or
+                        msg.step % 2 or len(msg.data) != msg.height * msg.step):
+                    raise ValueError(f"{path}: unsupported or malformed millimetre depth image")
+                depth_times.append(t_s)
 
-    if latest_info is None or not lidar_buf or not depth_buf:
+    if latest_info is None or not lidar_times or not depth_times:
         return []
+    if not np.all(np.isfinite(latest_info)):
+        raise ValueError(f"{path}: nonfinite intrinsics")
+    ordered_depth = sorted((stamp, index) for index, stamp in enumerate(depth_times))
+    ordered_times = [row[0] for row in ordered_depth]
+    pairs = []
+    for lidar_index, stamp in enumerate(lidar_times):
+        index = bisect_left(ordered_times, stamp)
+        candidates = ordered_depth[max(0, index - 1):index + 1]
+        depth_stamp, depth_index = min(candidates, key=lambda row: abs(row[0] - stamp))
+        if abs(depth_stamp - stamp) <= sync_tol_s:
+            pairs.append((lidar_index, depth_index))
+    if len(pairs) > max_frames:
+        pairs = [pairs[index] for index in np.linspace(0, len(pairs) - 1, max_frames, dtype=int)]
+    selected_lidar = {pair[0] for pair in pairs}
+    selected_depth = {pair[1] for pair in pairs}
+    lidar_buf, depth_buf = {}, {}
+    counters = {LIDAR: 0, DEPTH: 0}
+    with rosbag.Bag(path) as bag:
+        for topic, msg, _ in bag.read_messages(topics=[LIDAR, DEPTH]):
+            index = counters[topic]
+            counters[topic] += 1
+            if topic == LIDAR and index in selected_lidar:
+                lidar_buf[index] = np.array([(p.x, p.y, p.z) for p in msg.points
+                                             if np.isfinite(p.x) and np.isfinite(p.y) and np.isfinite(p.z)],
+                                            dtype=float).reshape(-1, 3)
+            elif topic == DEPTH and index in selected_depth:
+                if (msg.height, msg.width) != info_shape:
+                    raise ValueError(f"{path}: depth dimensions disagree with CameraInfo")
+                raw = np.frombuffer(msg.data, dtype='<u2').reshape(msg.height, msg.step // 2)
+                depth_buf[index] = raw[:, :msg.width].astype(np.float32) * 0.001
 
-    depth_times = np.array([d[0] for d in depth_buf], dtype=float)
     matched = []
-    for t_l, pts in lidar_buf:
-        idx = int(np.argmin(np.abs(depth_times - t_l)))
-        if abs(depth_times[idx] - t_l) > sync_tol_s:
+    for lidar_index, depth_index in pairs:
+        pts = lidar_buf[lidar_index]
+        if not pts.size:
             continue
-        depth_m = depth_buf[idx][1]
+        depth_m = depth_buf[depth_index]
         cam0 = pts @ CAD_R.T + CAD_T
         z0 = cam0[:, 2]
         keep = (z0 > 0.25) & (z0 < 8.5)
@@ -288,7 +322,7 @@ def main():
     parser.add_argument(
         "--holdout-last",
         action="store_true",
-        help="Use the last bag as independent holdout test set (when >=2 bags provided)",
+        help="Use the last bag as independent holdout test set (requires >=2 distinct bags)",
     )
     parser.add_argument(
         "--sync-tol", type=float, default=0.10, help="LiDAR-depth max sync diff in seconds"
@@ -300,6 +334,11 @@ def main():
         help="Subsample frames per bag to keep optimization fast",
     )
     args = parser.parse_args()
+    if args.max_frames_per_bag < 1 or not np.isfinite(args.sync_tol) or args.sync_tol < 0:
+        parser.error("positive max-frames-per-bag and nonnegative finite sync-tol required")
+    bag_paths = [Path(path).resolve() for path in args.bags]
+    if args.holdout_last and (len(bag_paths) < 2 or bag_paths[-1] in bag_paths[:-1]):
+        parser.error("--holdout-last requires a separate final bag absent from training paths")
     lidar_frame_id = args.lidar_frame_id
     if lidar_frame_id is None:
         try:
@@ -314,7 +353,8 @@ def main():
     groups = []
     for path in args.bags:
         try:
-            fr = load_frames(path, lidar_frame_id, sync_tol_s=args.sync_tol)
+            fr = load_frames(path, lidar_frame_id, sync_tol_s=args.sync_tol,
+                             max_frames=args.max_frames_per_bag)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         if len(fr) > args.max_frames_per_bag:
@@ -374,6 +414,14 @@ def main():
     print(f"test_frames: {len(test)}")
     print(f"cad_holdout_abs_med_m: {cad_med:.6f}")
     print(f"cad_holdout_P95_m: {cad_p95:.6f}")
+    print(f"holdout_total_candidates: {len(test_val)}")
+    print(f"cad_holdout_valid_candidates: {int(np.count_nonzero(cad_val))}")
+    print(f"fit_holdout_valid_candidates: {int(np.count_nonzero(test_val))}")
+    common = cad_val & test_val
+    print(f"common_holdout_valid_candidates: {int(np.count_nonzero(common))}")
+    if np.any(common):
+        print(f"cad_common_holdout_P95_m: {float(np.percentile(np.abs(cad_res[common]), 95)):.6f}")
+        print(f"fit_common_holdout_P95_m: {float(np.percentile(np.abs(test_res[common]), 95)):.6f}")
     export_rotation = [f"{value:.9g}" for value in best_R.ravel()]
     try:
         validate_rotation(np.array(export_rotation, dtype=float).reshape(3, 3))
