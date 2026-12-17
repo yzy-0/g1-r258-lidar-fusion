@@ -1,6 +1,7 @@
 #include "g1_perception_fusion/sparse_geom_supplement.hpp"
 
 #include <cmath>
+#include <array>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -112,6 +113,26 @@ void invalid_inputs() {
   try { SparseGeomSupplement bad(c); } catch (const std::invalid_argument&) { threw = true; }
   require(threw, "invalid config must be rejected");
 }
+void optical_to_base_transform() {
+  auto c = config();
+  c.apply_output_transform = true;
+  c.optical_to_output_R = {0,0,1, -1,0,0, 0,-1,0};
+  c.optical_to_output_t = {0.1,0.0,1.07};
+  c.ground_y_max_m = 0.0;
+  SparseGeomSupplement core(c);
+  const auto r = core.process({1500}, 1, 1, {7.5,15,-1,1}, 1, 1);
+  require(r.points.size() == 1, "optical ground filter must run before transform");
+  near(r.points[0].x, 1.6); near(r.points[0].y, -0.2); near(r.points[0].z, 1.17);
+}
+void invalid_output_transform_rejected() {
+  for (const auto matrix : {std::array<double,9>{0,0,0,0,0,0,0,0,0},
+                            std::array<double,9>{-1,0,0,0,1,0,0,0,1}}) {
+    auto c = config(); c.apply_output_transform = true; c.optical_to_output_R = matrix;
+    bool threw = false;
+    try { SparseGeomSupplement bad(c); } catch (const std::invalid_argument&) { threw = true; }
+    require(threw, "invalid rotation must be rejected");
+  }
+}
 std::string xml_escape(const std::string& text) {
   std::string escaped;
   for (const char ch : text) {
@@ -142,6 +163,8 @@ int main(int argc, char* argv[]) {
     {"output_cap", output_cap},
     {"ground_and_confirmation", ground_and_confirmation},
     {"invalid_inputs", invalid_inputs},
+    {"optical_to_base_transform", optical_to_base_transform},
+    {"invalid_output_transform_rejected", invalid_output_transform_rejected},
   };
   int failures = 0;
   std::string cases;
@@ -165,7 +188,8 @@ int main(int argc, char* argv[]) {
   if (argc == 3) {
     std::ofstream report(argv[2]);
     report << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-           << "<testsuite name=\"sparse_geom_supplement\" tests=\"6\" failures=\""
+           << "<testsuite name=\"sparse_geom_supplement\" tests=\""
+           << (sizeof(tests) / sizeof(tests[0])) << "\" failures=\""
            << failures << "\" errors=\"0\" skipped=\"0\">\n"
            << cases << "</testsuite>\n";
     report.close();
@@ -174,6 +198,6 @@ int main(int argc, char* argv[]) {
       return 1;
     }
   }
-  if (failures == 0) std::cout << "All 6 test groups passed.\n";
+  if (failures == 0) std::cout << "All 8 test groups passed.\n";
   return failures == 0 ? 0 : 1;
 }

@@ -2,6 +2,7 @@
 
 #include <utility>
 #include <cmath>
+#include <algorithm>
 #include <stdexcept>
 
 namespace g1_perception_fusion {
@@ -16,6 +17,28 @@ SparseGeomSupplement::SparseGeomSupplement(SparseGeomConfig config) : config_(co
       config.max_output_points == 0 || !std::isfinite(config.depth_max_age_ms) ||
       config.depth_max_age_ms < 0 || config.confirm_frames == 0) {
     throw std::invalid_argument("Invalid sparse geometry configuration");
+  }
+  if (config.apply_output_transform) {
+    for (double value : config.optical_to_output_R) {
+      if (!std::isfinite(value)) throw std::invalid_argument("Non-finite output rotation");
+    }
+    for (double value : config.optical_to_output_t) {
+      if (!std::isfinite(value)) throw std::invalid_argument("Non-finite output translation");
+    }
+    double max_orthogonality_error = 0.0;
+    for (std::size_t row = 0; row < 3; ++row) {
+      for (std::size_t col = 0; col < 3; ++col) {
+        double value = 0.0;
+        for (std::size_t k = 0; k < 3; ++k)
+          value += config.optical_to_output_R[k * 3 + row] * config.optical_to_output_R[k * 3 + col];
+        max_orthogonality_error = std::max(max_orthogonality_error, std::abs(value - (row == col ? 1.0 : 0.0)));
+      }
+    }
+    const auto& r = config.optical_to_output_R;
+    const double determinant = r[0] * (r[4] * r[8] - r[5] * r[7]) -
+        r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]);
+    if (max_orthogonality_error > 1e-2 || determinant <= 0.99)
+      throw std::invalid_argument("Invalid optical-to-output rotation");
   }
 }
 
@@ -93,6 +116,16 @@ SparseGeomResult SparseGeomSupplement::process(
   }
   confirmations_ = std::move(next_confirmations);
   last_frame_time_s_ = frame_time_s;
+  if (config_.apply_output_transform) {
+    const auto& r = config_.optical_to_output_R;
+    const auto& t = config_.optical_to_output_t;
+    for (auto& point : result.points) {
+      const double x = point.x, y = point.y, z = point.z;
+      point = {r[0] * x + r[1] * y + r[2] * z + t[0],
+               r[3] * x + r[4] * y + r[5] * z + t[1],
+               r[6] * x + r[7] * y + r[8] * z + t[2]};
+    }
+  }
   return result;
 }
 

@@ -8,6 +8,7 @@
 #include <std_msgs/String.h>
 
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -79,6 +80,19 @@ class SparseGeomNode {
     c.max_output_points = positiveSize("max_output_points", c.max_output_points);
     c.depth_max_age_ms = parameter<double>("depth_max_age_ms", c.depth_max_age_ms);
     c.confirm_frames = positiveSize("confirm_frames", c.confirm_frames);
+    c.apply_output_transform = parameter<bool>("apply_output_transform", c.apply_output_transform);
+    const auto rotation = parameter<std::vector<double>>("optical_to_output_R", {});
+    const auto translation = parameter<std::vector<double>>("optical_to_output_t", {});
+    if (!rotation.empty()) {
+      if (rotation.size() != c.optical_to_output_R.size()) throw std::invalid_argument("optical_to_output_R must have length 9");
+      std::copy(rotation.begin(), rotation.end(), c.optical_to_output_R.begin());
+    }
+    if (!translation.empty()) {
+      if (translation.size() != c.optical_to_output_t.size()) throw std::invalid_argument("optical_to_output_t must have length 3");
+      std::copy(translation.begin(), translation.end(), c.optical_to_output_t.begin());
+    }
+    if (c.apply_output_transform && (rotation.empty() || translation.empty()))
+      throw std::invalid_argument("output transform requires optical_to_output_R and optical_to_output_t");
     if (c.max_output_points > std::numeric_limits<std::uint32_t>::max() / 12u) {
       throw std::invalid_argument("max_output_points exceeds PointCloud2 row_step capacity");
     }

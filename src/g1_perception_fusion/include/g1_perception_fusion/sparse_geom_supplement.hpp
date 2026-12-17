@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <limits>
 #include <map>
 #include <tuple>
@@ -20,6 +21,9 @@ struct SparseGeomConfig {
   std::size_t max_output_points = 2000;
   double depth_max_age_ms = 420.0;
   std::size_t confirm_frames = 2;
+  bool apply_output_transform = false;
+  std::array<double, 9> optical_to_output_R = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  std::array<double, 3> optical_to_output_t = {0.0, 0.0, 0.0};
 };
 
 struct CameraIntrinsics { double fx, fy, cx, cy; };

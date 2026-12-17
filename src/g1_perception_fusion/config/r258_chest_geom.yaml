@@ -1,0 +1,6 @@
+output_frame_id: base_link
+apply_output_transform: true
+ground_y_max_m: 1.00
+depth_max_age_ms: 250.0
+optical_to_output_R: [0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0]
+optical_to_output_t: [0.102, 0.0, 1.07]
