@@ -8,8 +8,10 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
-#include <set>
+#include <limits>
+#include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,6 +32,8 @@ struct Options {
     std::vector<std::string> modeNames{"yolov7", "yolact", "seg", "pose", "hand"};
     int frames = kDefaultFrames;
     int switches = kDefaultSwitches;
+    std::string segPgm;
+    std::string yolactPgm;
 };
 
 struct ModeResult {
@@ -40,7 +44,7 @@ struct ModeResult {
 void PrintUsage(const char* program) {
     std::cout << "Usage: " << program
               << " [--modes yolov7,yolact,seg,pose,hand]"
-              << " [--frames 12] [--switches 10]\n";
+              << " [--frames 12] [--switches 10] [--seg-pgm PATH] [--yolact-pgm PATH]\n";
 }
 
 bool ParsePositiveInt(const std::string& text, int& value) {
@@ -82,7 +86,8 @@ bool ParseArgs(int argc, char** argv, Options& options) {
             PrintUsage(argv[0]);
             return false;
         }
-        if (argument == "--modes" || argument == "--frames" || argument == "--switches") {
+        if (argument == "--modes" || argument == "--frames" || argument == "--switches" ||
+            argument == "--seg-pgm" || argument == "--yolact-pgm") {
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for " << argument << "\n";
                 return false;
@@ -98,6 +103,12 @@ bool ParseArgs(int argc, char** argv, Options& options) {
                     std::cerr << "Invalid --frames value\n";
                     return false;
                 }
+            } else if (argument == "--seg-pgm" || argument == "--yolact-pgm") {
+                if (value.empty() || value.compare(0, 2, "--") == 0) {
+                    std::cerr << "Missing path for " << argument << "\n";
+                    return false;
+                }
+                (argument == "--seg-pgm" ? options.segPgm : options.yolactPgm) = value;
             } else if (!ParsePositiveInt(value, options.switches)) {
                 std::cerr << "Invalid --switches value\n";
                 return false;
@@ -106,6 +117,10 @@ bool ParseArgs(int argc, char** argv, Options& options) {
         }
         std::cerr << "Unknown argument: " << argument << "\n";
         PrintUsage(argv[0]);
+        return false;
+    }
+    if (!options.segPgm.empty() && options.segPgm == options.yolactPgm) {
+        std::cerr << "Use distinct PGM paths for seg and yolact\n";
         return false;
     }
     return true;
@@ -166,70 +181,57 @@ void PrintDataStatus(const std::shared_ptr<const InuDev::CCnnAppFrame>& frame) {
                                    + " bpp=" + std::to_string(segmentation->BytesPerPixel())) : "0") << "\n";
 }
 
-std::array<unsigned char, 3> PixelRgb(const unsigned char* pixel, int bytesPerPixel) {
-    if (bytesPerPixel <= 0 || pixel == nullptr) {
-        return {0, 0, 0};
-    }
-    if (bytesPerPixel == 1) {
-        return {pixel[0], pixel[0], pixel[0]};
-    }
-    if (bytesPerPixel == 2) {
-        return {pixel[0], pixel[0], pixel[0]};
-    }
-    return {pixel[0], pixel[1], pixel[2]};
+constexpr std::size_t kMaskBytesPerPixel = sizeof(std::uint8_t);
+constexpr unsigned int kMaxClassId = std::numeric_limits<std::uint8_t>::max();
+using SegmentationLabels = std::map<std::uint32_t, std::string>;
+
+bool IsMaskMode(const Mode& mode) {
+    return mode.type == InuDev::CCnnAppFrame::eSegmentation || mode.type == InuDev::CCnnAppFrame::eYolact;
 }
 
-void PrintPixelSample(const unsigned char* data, int width, int height, int bytesPerPixel) {
-    if (data == nullptr || width <= 0 || height <= 0 || bytesPerPixel <= 0) {
-        return;
+void ProbeMask(const InuDev::CCnnAppFrame& frame, const Mode& mode,
+               const SegmentationLabels& labels, bool report, const std::string& path) {
+    if (!frame.Valid || frame.GetOutputType() != mode.type) {
+        throw std::runtime_error("Invalid CNN frame or unexpected output type");
     }
-    std::set<std::array<unsigned char, 3>> unique;
-    const int sampleCount = std::min(16, width * height);
-    for (int index = 0; index < sampleCount; ++index) {
-        unique.insert(PixelRgb(data + static_cast<std::size_t>(index) * bytesPerPixel, bytesPerPixel));
+    const auto image = frame.GetSegmentationData();
+    if (image && (image->Format() != InuDev::eSegmentationImage || image->BytesPerPixel() != kMaskBytesPerPixel)) {
+        throw std::runtime_error("GetSegmentationData returned an unexpected image format or BPP");
     }
-    std::cout << "  PIXELS_FIRST16_UNIQUE_RGB=";
-    bool first = true;
-    for (const auto& pixel : unique) {
-        if (!first) {
-            std::cout << ";";
-        }
-        first = false;
-        std::cout << "(" << static_cast<int>(pixel[0]) << ","
-                  << static_cast<int>(pixel[1]) << ","
-                  << static_cast<int>(pixel[2]) << ")";
+    const std::int64_t width = image ? static_cast<std::int64_t>(image->Width()) : frame.GetWidth();
+    const std::int64_t height = image ? static_cast<std::int64_t>(image->Height()) : frame.GetHeight();
+    const auto* data = image ? image->GetData() : frame.GetData();
+    const auto bufferBytes = image ? image->BufferSize() : frame.GetDataSize();
+    const auto planeBytes = width > 0 && height > 0 ? static_cast<std::uint64_t>(width) * height : 0;
+    const auto* source = image ? "GetSegmentationData" : "GetData";
+    if (!data || planeBytes == 0 || (image ? bufferBytes != planeBytes : bufferBytes < planeBytes)) {
+        throw std::runtime_error(std::string(source) + " is not a packed U8 mask: " +
+                                 std::to_string(width) + "x" + std::to_string(height) +
+                                 ", plane_bytes=" + std::to_string(planeBytes) +
+                                 ", buffer_bytes=" + std::to_string(bufferBytes));
     }
-    std::cout << "\n";
-}
+    if (!report) return;
 
-bool SavePpm(const std::string& modeName, const std::shared_ptr<InuDev::CImageFrame>& seg) {
-    if (!seg || seg->Width() <= 0 || seg->Height() <= 0 || seg->GetData() == nullptr) {
-        return false;
+    std::array<std::size_t, kMaxClassId + 1> counts{};
+    for (std::size_t index = 0; index < planeBytes; ++index) ++counts[data[index]];
+    std::cout << "  MASK source=" << source << " width=" << width << " height=" << height
+              << " plane_bytes=" << planeBytes << " buffer_bytes=" << bufferBytes
+              << " nonzero_pixels=" << (planeBytes - counts[0]) << "\n";
+    for (std::uint32_t id = 0; id < counts.size(); ++id) {
+        if (!counts[id]) continue;
+        const auto label = labels.find(id);
+        std::cout << "  MASK_CLASS id=" << id << " pixels=" << counts[id];
+        if (label != labels.end()) std::cout << " label=" << label->second;
+        std::cout << "\n";
     }
-    const int width = seg->Width();
-    const int height = seg->Height();
-    const int bytesPerPixel = seg->BytesPerPixel();
-    if (bytesPerPixel <= 0) {
-        return false;
-    }
-    const std::string path = "/tmp/probe_" + modeName + ".ppm";
+    if (path.empty()) return;
     std::ofstream output(path, std::ios::binary);
-    if (!output) {
-        std::cout << "  PPM_ERR=OPEN path=" << path << "\n";
-        return false;
-    }
-    output << "P6\n" << width << " " << height << "\n255\n";
-    const auto* data = static_cast<const unsigned char*>(seg->GetData());
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const auto pixel = PixelRgb(data + (static_cast<std::size_t>(y) * width + x) * bytesPerPixel,
-                                        bytesPerPixel);
-            output.write(reinterpret_cast<const char*>(pixel.data()), 3);
-        }
-    }
-    const bool ok = output.good();
-    std::cout << "  PPM_" << (ok ? "SAVED" : "ERR") << "=" << path << "\n";
-    return ok;
+    if (!output) throw std::runtime_error("Cannot open PGM: " + path);
+    output << "P5\n" << width << " " << height << "\n" << kMaxClassId << "\n";
+    output.write(reinterpret_cast<const char*>(data), planeBytes);
+    output.close();
+    if (!output) throw std::runtime_error("Cannot write PGM: " + path);
+    std::cout << "  PGM_SAVED=" << path << "\n";
 }
 
 void StopAndTerminate(const std::shared_ptr<InuDev::CCnnAppStream>& stream) {
@@ -249,6 +251,7 @@ void StopAndTerminate(const std::shared_ptr<InuDev::CCnnAppStream>& stream) {
 bool ProbeMode(const std::shared_ptr<InuDev::CInuSensor>& sensor,
                const Mode& mode,
                int frameCount,
+               const std::string& pgmPath,
                ModeResult& result) {
     result.mode = mode;
     result.started = false;
@@ -275,6 +278,15 @@ bool ProbeMode(const std::shared_ptr<InuDev::CInuSensor>& sensor,
             return false;
         }
         result.started = true;
+        const bool maskMode = IsMaskMode(mode);
+        SegmentationLabels labels;
+        if (maskMode) {
+            const auto labelError = stream->GetSegmentationLabels(labels);
+            if (labelError != InuDev::eOK) {
+                PrintError("  SEGMENTATION_LABELS_ERR", labelError);
+                labels.clear();
+            }
+        }
 
         int successFrames = 0;
         int timeoutFrames = 0;
@@ -295,6 +307,10 @@ bool ProbeMode(const std::shared_ptr<InuDev::CInuSensor>& sensor,
                 continue;
             }
             ++successFrames;
+            if (maskMode) {
+                ProbeMask(*frame, mode, labels, successFrames == 1, pgmPath);
+                continue;
+            }
             const bool inspectFrame = (successFrames == 4 || (index == frameCount - 1 && firstFrame));
             if (inspectFrame) {
                 firstFrame = false;
@@ -308,31 +324,9 @@ bool ProbeMode(const std::shared_ptr<InuDev::CInuSensor>& sensor,
                           << " inferred_bpp=" << fbpp
                           << " data=" << (frame->GetData() != nullptr ? "non-null" : "null") << "\n";
                 PrintDataStatus(frame);
-                if (mode.name == "seg" || mode.name == "yolact") {
-                    const auto seg = frame->GetSegmentationData();
-                    if (seg && seg->GetData() != nullptr && seg->Width() > 0 && seg->Height() > 0) {
-                        PrintPixelSample(static_cast<const unsigned char*>(seg->GetData()),
-                                         seg->Width(), seg->Height(), seg->BytesPerPixel());
-                        SavePpm(mode.name, seg);
-                    } else if (frame->GetData() != nullptr && fw > 0 && fh > 0 && fbpp > 0) {
-                        const auto* raw = static_cast<const unsigned char*>(frame->GetData());
-                        PrintPixelSample(raw, fw, fh, fbpp);
-                        const std::string path = "/tmp/probe_" + mode.name + ".ppm";
-                        std::ofstream out(path, std::ios::binary);
-                        if (out) {
-                            out << "P6\n" << fw << " " << fh << "\n255\n";
-                            for (int y = 0; y < fh; ++y) {
-                                for (int x = 0; x < fw; ++x) {
-                                    const auto px = PixelRgb(raw + (static_cast<std::size_t>(y) * fw + x) * fbpp, fbpp);
-                                    out.write(reinterpret_cast<const char*>(px.data()), 3);
-                                }
-                            }
-                            std::cout << "  RAW_PPM_SAVED=" << path << " bpp=" << fbpp << "\n";
-                        }
-                    }
-                }
             }
         }
+        if (maskMode && successFrames == 0) throw std::runtime_error("No mask frames received");
         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
         const double fps = elapsed > 0.0 ? static_cast<double>(successFrames) / elapsed : 0.0;
         std::cout << "MODE " << mode.name
@@ -464,13 +458,18 @@ int main(int argc, char** argv) {
         }
 
         std::vector<ModeResult> successfulModes;
+        bool maskFailed = false;
         for (const Mode& mode : modes) {
             ModeResult result;
-            if (ProbeMode(sensor, mode, options.frames, result) && result.started) {
+            const auto& pgmPath = mode.type == InuDev::CCnnAppFrame::eYolact ? options.yolactPgm : options.segPgm;
+            if (ProbeMode(sensor, mode, options.frames, pgmPath, result) && result.started) {
                 successfulModes.push_back(result);
+            } else if (IsMaskMode(mode)) {
+                maskFailed = true;
+                break;
             }
         }
-        RunSwitchStress(sensor, successfulModes, options.switches);
+        if (!maskFailed) RunSwitchStress(sensor, successfulModes, options.switches);
 
         if (rgbStream) { rgbStream->Stop(); rgbStream->Terminate(); }
         const InuDev::CInuError stopError = sensor->Stop();
@@ -481,7 +480,7 @@ int main(int argc, char** argv) {
         if (terminateError != InuDev::eOK) {
             PrintError("SENSOR TERMINATE_ERR", terminateError);
         }
-        return 0;
+        return maskFailed ? 4 : 0;
     } catch (const std::exception& exception) {
         std::cerr << "SENSOR EXCEPTION=" << exception.what() << "\n";
         if (sensor) {

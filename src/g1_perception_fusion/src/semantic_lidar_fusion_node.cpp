@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <g1_perception_msgs/SemanticFrame2D.h>
@@ -24,6 +25,36 @@ using g1_perception_fusion::Intrinsics;
 using g1_perception_fusion::LidarPoint;
 using g1_perception_fusion::SemanticLidarFusion;
 namespace {
+constexpr double kRotationOrthogonalityTolerance = 1e-2;
+constexpr double kRotationDeterminantTolerance = 1e-2;
+
+void ValidateRotation(const std::vector<double>& rotation) {
+  if (rotation.size() != 9 || !std::all_of(rotation.begin(), rotation.end(),
+      [](double value) { return std::isfinite(value); })) {
+    throw std::invalid_argument("extrinsics_R must contain nine finite numbers");
+  }
+  double max_error = 0.0;
+  for (std::size_t row = 0; row < 3; ++row) {
+    for (std::size_t col = 0; col < 3; ++col) {
+      double product = 0.0;
+      for (std::size_t axis = 0; axis < 3; ++axis) {
+        product += rotation[axis * 3 + row] * rotation[axis * 3 + col];
+      }
+      if (!std::isfinite(product)) throw std::invalid_argument("Non-finite extrinsics_R Gram matrix");
+      max_error = std::max(max_error, std::abs(product - (row == col ? 1.0 : 0.0)));
+    }
+  }
+  const double determinant = rotation[0] * (rotation[4] * rotation[8] - rotation[5] * rotation[7]) -
+      rotation[1] * (rotation[3] * rotation[8] - rotation[5] * rotation[6]) +
+      rotation[2] * (rotation[3] * rotation[7] - rotation[4] * rotation[6]);
+  if (max_error > kRotationOrthogonalityTolerance || !std::isfinite(determinant) ||
+      determinant <= 1.0 - kRotationDeterminantTolerance ||
+      determinant >= 1.0 + kRotationDeterminantTolerance) {
+    throw std::invalid_argument("extrinsics_R is not SO(3): max|R^T R - I|=" + std::to_string(max_error) +
+                                ", det(R)=" + std::to_string(determinant));
+  }
+}
+
 class SemanticLidarFusionNode {
  public:
   SemanticLidarFusionNode() : private_nh_("~") {
@@ -35,12 +66,15 @@ class SemanticLidarFusionNode {
     private_nh_.param("marker_lifetime_sec", marker_lifetime_sec_, 1.0);
     std::vector<double> rotation{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     std::vector<double> translation{0.0, 0.0, 0.0};
-    private_nh_.param("extrinsics_R", rotation, rotation);
+    if (private_nh_.hasParam("extrinsics_R") && !private_nh_.getParam("extrinsics_R", rotation)) {
+      throw std::invalid_argument("Cannot read extrinsics_R as a numeric array");
+    }
+    ValidateRotation(rotation);
     private_nh_.param("extrinsics_t", translation, translation);
     private_nh_.param("cloud_max_age_ms", cloud_max_age_ms_, 500.0);
     extrinsics_.R = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     extrinsics_.t = {0.0, 0.0, 0.0};
-    if (rotation.size() == 9) std::copy(rotation.begin(), rotation.end(), extrinsics_.R.begin());
+    std::copy(rotation.begin(), rotation.end(), extrinsics_.R.begin());
     if (translation.size() == 3) std::copy(translation.begin(), translation.end(), extrinsics_.t.begin());
     semantic_sub_ = nh_.subscribe("/perception/semantic_2d", 1, &SemanticLidarFusionNode::semanticCallback, this);
     camera_info_sub_ = nh_.subscribe("/camera/color/camera_info", 1, &SemanticLidarFusionNode::cameraInfoCallback, this);
@@ -105,4 +139,14 @@ class SemanticLidarFusionNode {
 #endif
 };
 }
-int main(int argc, char** argv) { ros::init(argc, argv, "semantic_lidar_fusion_node"); SemanticLidarFusionNode node; ros::spin(); return 0; }
+int main(int argc, char** argv) {
+  ros::init(argc, argv, "semantic_lidar_fusion_node");
+  try {
+    SemanticLidarFusionNode node;
+    ros::spin();
+    return 0;
+  } catch (const std::invalid_argument& error) {
+    ROS_FATAL_STREAM(error.what());
+    return 1;
+  }
+}

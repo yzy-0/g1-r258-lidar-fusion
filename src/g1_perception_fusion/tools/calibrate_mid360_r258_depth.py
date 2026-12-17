@@ -3,13 +3,18 @@
 import argparse
 import random
 import sys
+from pathlib import Path
 
 import numpy as np
 import rosbag
+import yaml
 
 LIDAR = "/livox/lidar"
 DEPTH = "/camera/aligned_depth_to_color/image_raw"
 INFO = "/camera/color/camera_info"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config" / "r258_chest_extrinsics.yaml"
+ROTATION_ORTHOGONALITY_TOL = 1e-2
+ROTATION_DETERMINANT_TOL = 1e-2
 CAD_R = np.array(
     [[0.0, 1.0, 0.0],
      [0.040132, 0.0, 0.999194],
@@ -73,7 +78,18 @@ def _msg_stamp(msg, bag_stamp):
     return bag_stamp.to_sec()
 
 
-def load_frames(path, sync_tol_s=0.10, max_points_per_frame=1500):
+def validate_rotation(rotation):
+    if rotation.shape != (3, 3) or not np.all(np.isfinite(rotation)):
+        raise ValueError("extrinsics_R must be a finite 3x3 matrix")
+    with np.errstate(over="ignore", invalid="ignore"):
+        max_error = float(np.max(np.abs(rotation.T @ rotation - np.eye(3))))
+        determinant = float(np.linalg.det(rotation))
+    if (not 0.0 <= max_error <= ROTATION_ORTHOGONALITY_TOL or
+            not 1.0 - ROTATION_DETERMINANT_TOL < determinant < 1.0 + ROTATION_DETERMINANT_TOL):
+        raise ValueError(f"extrinsics_R is not SO(3): max|R^T R - I|={max_error}, det(R)={determinant}")
+
+
+def load_frames(path, lidar_frame_id, sync_tol_s=0.10, max_points_per_frame=1500):
     """Extract synchronized (lidar_xyz, depth_m, intrinsics) tuples from a rosbag."""
     latest_info = None
     lidar_buf = []
@@ -85,6 +101,8 @@ def load_frames(path, sync_tol_s=0.10, max_points_per_frame=1500):
                 if msg.K[0] > 0.0 and msg.K[4] > 0.0:
                     latest_info = np.array([msg.K[0], msg.K[4], msg.K[2], msg.K[5]], dtype=float)
             elif topic == LIDAR:
+                if msg.header.frame_id != lidar_frame_id:
+                    raise ValueError(f"{path}: {LIDAR} frame_id {msg.header.frame_id!r}, expected {lidar_frame_id!r}")
                 pts = np.array(
                     [(p.x, p.y, p.z) for p in msg.points
                      if np.isfinite(p.x) and np.isfinite(p.y) and np.isfinite(p.z)],
@@ -264,6 +282,9 @@ def main():
         description="Offline 6-DoF MID-360 to R258 depth extrinsic refinement (pure NumPy)."
     )
     parser.add_argument("--bags", nargs="+", required=True, help="One or more ROS1 bag files")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
+                        help="YAML containing lidar_frame_id (default: %(default)s)")
+    parser.add_argument("--lidar-frame-id", help="Override the expected lidar_frame_id from YAML")
     parser.add_argument(
         "--holdout-last",
         action="store_true",
@@ -279,10 +300,23 @@ def main():
         help="Subsample frames per bag to keep optimization fast",
     )
     args = parser.parse_args()
+    lidar_frame_id = args.lidar_frame_id
+    if lidar_frame_id is None:
+        try:
+            with args.config.open(encoding="utf-8") as stream:
+                config = yaml.safe_load(stream)
+        except (OSError, yaml.YAMLError) as exc:
+            parser.error(f"cannot read {args.config}: {exc}")
+        lidar_frame_id = config.get("lidar_frame_id") if isinstance(config, dict) else None
+    if not isinstance(lidar_frame_id, str) or not lidar_frame_id.strip():
+        parser.error("lidar_frame_id must be a nonempty string")
 
     groups = []
     for path in args.bags:
-        fr = load_frames(path, sync_tol_s=args.sync_tol)
+        try:
+            fr = load_frames(path, lidar_frame_id, sync_tol_s=args.sync_tol)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
         if len(fr) > args.max_frames_per_bag:
             idx = np.linspace(0, len(fr) - 1, args.max_frames_per_bag, dtype=int)
             fr = [fr[i] for i in idx]
@@ -340,7 +374,12 @@ def main():
     print(f"test_frames: {len(test)}")
     print(f"cad_holdout_abs_med_m: {cad_med:.6f}")
     print(f"cad_holdout_P95_m: {cad_p95:.6f}")
-    print("extrinsics_R: [" + ", ".join(f"{x:.9g}" for x in best_R.ravel()) + "]")
+    export_rotation = [f"{value:.9g}" for value in best_R.ravel()]
+    try:
+        validate_rotation(np.array(export_rotation, dtype=float).reshape(3, 3))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print("extrinsics_R: [" + ", ".join(export_rotation) + "]")
     print("extrinsics_t: [" + ", ".join(f"{x:.9g}" for x in best_t) + "]")
     print(f"holdout_abs_med_m: {median:.6f}")
     print(f"holdout_P95_m: {p95:.6f}")
