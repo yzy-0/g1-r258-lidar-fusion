@@ -18,6 +18,9 @@ SparseGeomSupplement::SparseGeomSupplement(SparseGeomConfig config) : config_(co
       config.depth_max_age_ms < 0 || config.confirm_frames == 0) {
     throw std::invalid_argument("Invalid sparse geometry configuration");
   }
+  if (config.min_output_height_m != -std::numeric_limits<double>::infinity() &&
+      (!config.apply_output_transform || !std::isfinite(config.min_output_height_m)))
+    throw std::invalid_argument("Height filtering requires a finite threshold and output transform");
   if (config.apply_output_transform) {
     for (double value : config.optical_to_output_R) {
       if (!std::isfinite(value)) throw std::invalid_argument("Non-finite output rotation");
@@ -88,7 +91,10 @@ SparseGeomResult SparseGeomSupplement::process(
         if (!index_ok(ix) || !index_ok(iy) || !index_ok(iz)) {
           return reject(SparseGeomStatus::INVALID_INPUT);
         }
-        if (p.y <= config_.ground_y_max_m) {
+        const auto& r = config_.optical_to_output_R;
+        const double height_m = r[6]*p.x + r[7]*p.y + r[8]*p.z + config_.optical_to_output_t[2];
+        if (p.y <= config_.ground_y_max_m &&
+            (!config_.apply_output_transform || height_m >= config_.min_output_height_m)) {
           auto& a = voxels[{static_cast<std::int64_t>(ix),
                             static_cast<std::int64_t>(iy), static_cast<std::int64_t>(iz)}];
           a.x += p.x; a.y += p.y; a.z += p.z; ++a.count;

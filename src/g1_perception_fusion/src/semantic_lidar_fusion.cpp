@@ -4,6 +4,12 @@
 #include <utility>
 namespace g1_perception_fusion {
 namespace {
+std::array<double, 3> outputPoint(const Extrinsics& pose, double x, double y, double z) {
+  auto p = pose.t;
+  for (std::size_t i = 0; i < 3; ++i)
+    p[i] += pose.R[3*i] * x + pose.R[3*i+1] * y + pose.R[3*i+2] * z;
+  return p;
+}
 struct PointCam { double x = 0.0; double y = 0.0; double z = 0.0; LidarPoint lidar; };
 bool finite(double value) { return std::isfinite(value); }
 bool validIntrinsics(const Intrinsics& k) { return k.width > 0 && k.height > 0 && finite(k.fx) && finite(k.fy) && finite(k.cx) && finite(k.cy) && k.fx > 0.0 && k.fy > 0.0; }
@@ -24,7 +30,7 @@ SemanticLidarFusion::SemanticLidarFusion(const FusionConfig& config) : config_(c
   if (config_.min_lidar_points == 0) config_.min_lidar_points = 3;
 }
 void SemanticLidarFusion::reset() { tracks_.clear(); next_id_ = 1; }
-std::vector<FusedObject3D> SemanticLidarFusion::fuseAndTrack(double timestamp_sec, const std::vector<Detection2D>& detections, const std::vector<LidarPoint>& cloud, const Intrinsics& intrinsics, const Extrinsics& extrinsics) {
+std::vector<FusedObject3D> SemanticLidarFusion::fuseAndTrack(double timestamp_sec, const std::vector<Detection2D>& detections, const std::vector<LidarPoint>& cloud, const Intrinsics& intrinsics, const Extrinsics& extrinsics, const Extrinsics& lidar_to_output) {
   if (!finite(timestamp_sec) || !validIntrinsics(intrinsics)) return {};
   std::vector<PointCam> projected; projected.reserve(cloud.size());
   for (const LidarPoint& point : cloud) {
@@ -53,13 +59,19 @@ std::vector<FusedObject3D> SemanticLidarFusion::fuseAndTrack(double timestamp_se
       for (const PointCam& point : candidates) if (std::abs(point.z - seed) <= config_.depth_cluster_band_m) foreground.push_back(point.lidar);
       if (foreground.size() >= config_.min_lidar_points) {
         std::vector<double> xs, ys, zs; xs.reserve(foreground.size()); ys.reserve(foreground.size()); zs.reserve(foreground.size());
-        for (const LidarPoint& point : foreground) { xs.push_back(point.x); ys.push_back(point.y); zs.push_back(point.z); }
+        for (const LidarPoint& point : foreground) {
+          const auto p = outputPoint(lidar_to_output, point.x, point.y, point.z);
+          xs.push_back(p[0]); ys.push_back(p[1]); zs.push_back(p[2]);
+        }
         object.x = median(xs); object.y = median(ys); object.z = median(zs); object.sx = clampSize(percentile(xs, 0.9) - percentile(xs, 0.1)); object.sy = clampSize(percentile(ys, 0.9) - percentile(ys, 0.1)); object.sz = clampSize(percentile(zs, 0.9) - percentile(zs, 0.1)); object.source = detection.has_vision_depth ? 3U : 1U; object.is_valid = true;
       }
     }
     if (!object.is_valid && detection.has_vision_depth && finite(detection.vision_depth_m) && detection.vision_depth_m >= config_.min_z_cam_m && detection.vision_depth_m <= config_.max_range_m) {
       const double u = detection.x + detection.width * 0.5; const double v = detection.y + detection.height * 0.5; const double pc_x = (u - intrinsics.cx) * detection.vision_depth_m / intrinsics.fx; const double pc_y = (v - intrinsics.cy) * detection.vision_depth_m / intrinsics.fy; const double pc_z = detection.vision_depth_m;
-      object.x = extrinsics.R[0] * (pc_x - extrinsics.t[0]) + extrinsics.R[3] * (pc_y - extrinsics.t[1]) + extrinsics.R[6] * (pc_z - extrinsics.t[2]); object.y = extrinsics.R[1] * (pc_x - extrinsics.t[0]) + extrinsics.R[4] * (pc_y - extrinsics.t[1]) + extrinsics.R[7] * (pc_z - extrinsics.t[2]); object.z = extrinsics.R[2] * (pc_x - extrinsics.t[0]) + extrinsics.R[5] * (pc_y - extrinsics.t[1]) + extrinsics.R[8] * (pc_z - extrinsics.t[2]); object.sx = 0.5; object.sy = 0.5; object.sz = 1.2; object.source = 2U; object.is_valid = finite(object.x) && finite(object.y) && finite(object.z);
+      object.x = extrinsics.R[0] * (pc_x - extrinsics.t[0]) + extrinsics.R[3] * (pc_y - extrinsics.t[1]) + extrinsics.R[6] * (pc_z - extrinsics.t[2]); object.y = extrinsics.R[1] * (pc_x - extrinsics.t[0]) + extrinsics.R[4] * (pc_y - extrinsics.t[1]) + extrinsics.R[7] * (pc_z - extrinsics.t[2]); object.z = extrinsics.R[2] * (pc_x - extrinsics.t[0]) + extrinsics.R[5] * (pc_y - extrinsics.t[1]) + extrinsics.R[8] * (pc_z - extrinsics.t[2]);
+      const auto p = outputPoint(lidar_to_output, object.x, object.y, object.z);
+      object.x = p[0]; object.y = p[1]; object.z = p[2];
+      object.sx = 0.5; object.sy = 0.5; object.sz = 1.2; object.source = 2U; object.is_valid = finite(object.x) && finite(object.y) && finite(object.z);
     }
     if (object.is_valid) { object.distance_3d_m = distance3d(object.x, object.y, object.z); object.distance_xy_m = distance2d(object.x, object.y); observations.push_back(std::move(object)); }
   }

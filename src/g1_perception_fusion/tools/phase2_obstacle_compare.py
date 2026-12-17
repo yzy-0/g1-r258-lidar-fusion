@@ -64,6 +64,18 @@ def stamp_ns(message):
     return stamp
 
 
+def published_pose(config):
+    if 'output_invert_lidar_yz' in config or 'output_z_offset_m' in config:
+        raise ValueError('legacy output flip/offset cannot be used with driver-corrected data')
+    r = np.asarray(config['lidar_to_output_R'], dtype=float).reshape(3, 3)
+    t = np.asarray(config['lidar_to_output_t'], dtype=float)
+    if (t.shape != (3,) or not np.isfinite(t).all() or not np.isfinite(r).all()
+            or r[0, 0] <= 0 or r[2, 2] <= 0 or not 0.99 < np.linalg.det(r) < 1.01
+            or np.max(np.abs(r.T @ r - np.eye(3))) > .01):
+        raise ValueError('expected an upright, forward MID-360 rigid transform')
+    return r, t
+
+
 def read_trials(path, config, bounds, args):
     import rosbag
     from sensor_msgs import point_cloud2
@@ -71,10 +83,7 @@ def read_trials(path, config, bounds, args):
     lidar_topic = config.get('lidar_topic', LIDAR)
     lidar_frame = config['lidar_frame_id']
     output_frame = config['output_frame_id']
-    invert = config['output_invert_lidar_yz']
-    z_offset = float(config['output_z_offset_m'])
-    if not isinstance(invert, bool) or not np.isfinite(z_offset):
-        raise ValueError('invalid lidar output transform')
+    rotation, translation = published_pose(config)
     lidar_rows, geom_rows = [], []
     with rosbag.Bag(path) as bag:
         for topic, msg, _ in bag.read_messages(topics=[lidar_topic, args.geom_topic]):
@@ -83,9 +92,7 @@ def read_trials(path, config, bounds, args):
                 if msg.header.frame_id != lidar_frame:
                     raise ValueError('unexpected LiDAR frame ' + msg.header.frame_id)
                 points = np.array([(p.x, p.y, p.z) for p in msg.points], dtype=float).reshape(-1, 3)
-                if invert:
-                    points[:, 1:] *= -1
-                    points[:, 2] += z_offset
+                points = points @ rotation.T + translation
                 lidar_rows.append((stamp, voxel_keys(points, bounds, args.voxel_m)))
             else:
                 if msg.header.frame_id != output_frame:

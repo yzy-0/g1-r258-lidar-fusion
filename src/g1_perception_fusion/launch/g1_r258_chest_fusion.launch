@@ -8,7 +8,7 @@
         name="r258_yolov7_demo_node" output="screen"
         args="_sync_tol_ms:=$(arg sync_tol_ms) _enable_viz:=$(arg enable_viz)" />
   <node pkg="g1_perception_fusion" type="semantic_lidar_fusion_node"
-        name="semantic_lidar_fusion_node" output="screen">
+        name="semantic_lidar_fusion_node" clear_params="true" output="screen">
     <rosparam command="load" file="$(find g1_perception_fusion)/config/r258_chest_extrinsics.yaml" />
   </node>
   <!-- Automatically lock R258 RGB (Sensor_ID=2) exposure after streams initialize to prevent 50Hz AE oscillation -->

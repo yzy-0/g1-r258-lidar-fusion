@@ -77,6 +77,7 @@ class SparseGeomNode {
     c.stride_px = positiveSize("stride_px", c.stride_px);
     c.min_points_per_voxel = positiveSize("min_points_per_voxel", c.min_points_per_voxel);
     c.ground_y_max_m = parameter<double>("ground_y_max_m", c.ground_y_max_m);
+    c.min_output_height_m = parameter<double>("min_output_height_m", c.min_output_height_m);
     c.max_output_points = positiveSize("max_output_points", c.max_output_points);
     c.depth_max_age_ms = parameter<double>("depth_max_age_ms", c.depth_max_age_ms);
     c.confirm_frames = positiveSize("confirm_frames", c.confirm_frames);

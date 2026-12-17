@@ -1,6 +1,6 @@
 <launch>
   <node pkg="g1_perception_fusion" type="sparse_geom_node"
-        name="sparse_geom_node" output="screen">
+        name="sparse_geom_node" clear_params="true" output="screen">
     <rosparam command="load" file="$(find g1_perception_fusion)/config/r258_chest_geom.yaml" />
   </node>
 </launch>

@@ -6,6 +6,8 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
+import numpy as np
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import phase2_obstacle_compare as compare
@@ -61,6 +63,38 @@ class ObstacleCompareTests(unittest.TestCase):
         self.assertEqual(report['frame'], 'base_link')
         self.assertTrue(report['raw_reduction_ge_20_percent'])
         self.assertFalse(report['target_20_percent_pass'])
+
+    def test_published_floor_forward_and_optical_closure(self):
+        cfg = yaml.safe_load(compare.DEFAULT_CONFIG.read_text(encoding='utf-8'))
+        geom = yaml.safe_load(compare.DEFAULT_CONFIG.with_name('r258_chest_geom.yaml').read_text(encoding='utf-8'))
+        r, t = compare.published_pose(cfg)
+        c = np.array(geom['optical_to_output_R']).reshape(3, 3)
+        u = np.array(geom['optical_to_output_t'])
+        for rotation in [r, c]:
+            np.testing.assert_allclose(rotation.T @ rotation, np.eye(3), atol=1e-8)
+            self.assertAlmostEqual(np.linalg.det(rotation), 1.)
+        # Independent normals measured in the empty recording.
+        for rotation, offset, normal, height in [
+                (r, t, [.17316156, .03673181, .98420823], 1.22954),
+                (c, u, [-.04397304, -.9972215, -.06013025], 1.00772)]:
+            np.testing.assert_allclose(rotation @ normal, [0, 0, 1], atol=.005)
+            self.assertLess(abs((rotation @ (-height * np.array(normal)) + offset)[2]), .005)
+        np.testing.assert_allclose(t[:2], [0., 0.])
+        np.testing.assert_allclose(u[:2], [.102, 0.])
+        self.assertAlmostEqual(r[1, 0], 0.)
+        self.assertAlmostEqual(c[1, 2], 0.)
+        self.assertGreater(r[1, 1], 0.)
+        self.assertGreater(c[0, 2], 0.)
+        np.testing.assert_allclose(c @ np.reshape(cfg['extrinsics_R'], (3, 3)), r, atol=1e-8)
+        np.testing.assert_allclose(c @ cfg['extrinsics_t'] + u, t, atol=1e-8)
+
+    def test_duplicate_flip_and_bad_rotation_rejected(self):
+        cfg = yaml.safe_load(compare.DEFAULT_CONFIG.read_text(encoding='utf-8'))
+        for override in [{'output_invert_lidar_yz': True},
+                         {'lidar_to_output_R': np.diag([1., -1., -1.])},
+                         {'lidar_to_output_R': np.diag([1., -1., 1.])}]:
+            with self.assertRaises(ValueError):
+                compare.published_pose({**cfg, **override})
 
     def test_empty_trials(self):
         with self.assertRaises(ValueError):

@@ -1,17 +1,13 @@
-# CAD/URDF geometric extrinsic prior for chest-mounted Xinming R258 (pending FAST-Calib refinement).
-# Sources: G1 live probe + torso_link_23dof_rev_1_0.STL + robot.xacro
-# Measured color intrinsics: 1280x720, K=[576.0, 0, 640.03, 0, 576.0, 380.83, 0, 0, 1]
-# Measured floor optical Y height: y_opt_med=1.102m (suggested ground_y_max_m=1.00m for 10cm margin)
-# URDF chain: torso_link -> mid360_base_link xyz=[0.0002835, 0.00003, 0.40618], rpy=[0, 0.04014257, 0]
-#             mid360_base_link -> mid360_link rpy=[pi, 0, 0] (inverted Livox MID-360)
-# Torso CAD front surface: max_x=0.0797m (+ ~0.022m R258 thickness => x_cam~0.102m, z_cam~0.23m, y_cam~0)
-# Convention: p_cam = R * p_lidar + t (optical frame: +X right, +Y down, +Z forward); t prior accuracy ~+/-2-3cm.
+# Static level-floor prior only. MID360s_config.json already applies roll 180, pitch -2.3.
+# Columns are expressed in the published livox_frame, never the inverted raw sensor.
+# Project +X along the floor, keep CAD horizontal offsets and yaw. See Phase 2 handoff.
 lidar_topic: /livox/lidar
 lidar_frame_id: livox_frame
 output_frame_id: base_link
-output_invert_lidar_yz: true
-output_z_offset_m: 1.25
+lidar_to_output_R: [0.98495319601, -0.006421181354, -0.17270196901, 0.0, 0.99930951332, -0.037155034482, 0.172821299815, 0.036595969961, 0.984273098948]
+lidar_to_output_t: [0.0, 0.0, 1.230148905427]
 marker_lifetime_sec: 1.0
 cloud_max_age_ms: 500.0
-extrinsics_R: [0.0, 1.0, 0.0, 0.040132, 0.0, 0.999194, 0.999194, 0.0, -0.040132]
-extrinsics_t: [0.0, -0.18, -0.102]
+# Optical projection prior derived from the two output transforms. No 6-DoF acceptance.
+extrinsics_R: [-0.009866316442, -0.999939133837, -0.004938058429, -0.22802351473, 0.007058023789, -0.973630043205, 0.973605635014, -0.008480148664, -0.228079272509]
+extrinsics_t: [-0.009325474114, -0.215523939115, -0.114380727196]

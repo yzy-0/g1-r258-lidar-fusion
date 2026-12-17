@@ -22,6 +22,8 @@ struct SparseGeomConfig {
   double depth_max_age_ms = 420.0;
   std::size_t confirm_frames = 2;
   bool apply_output_transform = false;
+  // Disabled for optical-only users. Applied to each sample before voxelization.
+  double min_output_height_m = -std::numeric_limits<double>::infinity();
   std::array<double, 9> optical_to_output_R = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   std::array<double, 3> optical_to_output_t = {0.0, 0.0, 0.0};
 };

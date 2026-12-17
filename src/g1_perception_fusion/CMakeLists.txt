@@ -14,7 +14,8 @@ foreach(core_target sparse_geom_supplement semantic_lidar_fusion)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
   target_compile_features(${core_target} PUBLIC cxx_std_17)
-  set_target_properties(${core_target} PROPERTIES CXX_EXTENSIONS OFF)
+  # Both core interfaces changed with the level-floor transform. Avoid loading pre-change ROS overlays.
+  set_target_properties(${core_target} PROPERTIES CXX_EXTENSIONS OFF SOVERSION 2)
 endforeach()
 if(G1_FUSION_STANDALONE OR CATKIN_ENABLE_TESTING)
   enable_testing()

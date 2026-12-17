@@ -124,6 +124,21 @@ void optical_to_base_transform() {
   require(r.points.size() == 1, "optical ground filter must run before transform");
   near(r.points[0].x, 1.6); near(r.points[0].y, -0.2); near(r.points[0].z, 1.17);
 }
+void level_floor_before_cap() {
+  auto c = config();
+  c.min_output_height_m = .05;
+  bool rejected = false;
+  try { SparseGeomSupplement bad(c); } catch (const std::invalid_argument&) { rejected = true; }
+  require(rejected, "cannot filter height in optical frame");
+  c.apply_output_transform = true;
+  c.max_output_points = 1;
+  c.optical_to_output_R = {0,-.6,.8, -1,0,0, 0,-.8,-.6};
+  c.optical_to_output_t = {.102,0,1.2};
+  SparseGeomSupplement core(c);
+  const auto out = core.process({2000, 1800}, 2, 1, {10,10,0,0}, 1, 1);
+  require(out.points.size() == 1, "floor must not consume point cap");
+  near(out.points[0].z, .12);
+}
 void invalid_output_transform_rejected() {
   for (const auto matrix : {std::array<double,9>{0,0,0,0,0,0,0,0,0},
                             std::array<double,9>{-1,0,0,0,1,0,0,0,1}}) {
@@ -164,6 +179,7 @@ int main(int argc, char* argv[]) {
     {"ground_and_confirmation", ground_and_confirmation},
     {"invalid_inputs", invalid_inputs},
     {"optical_to_base_transform", optical_to_base_transform},
+    {"level_floor_before_cap", level_floor_before_cap},
     {"invalid_output_transform_rejected", invalid_output_transform_rejected},
   };
   int failures = 0;
@@ -198,6 +214,6 @@ int main(int argc, char* argv[]) {
       return 1;
     }
   }
-  if (failures == 0) std::cout << "All 8 test groups passed.\n";
+  if (failures == 0) std::cout << "All 9 test groups passed.\n";
   return failures == 0 ? 0 : 1;
 }
