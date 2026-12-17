@@ -22,7 +22,7 @@ SIDE = [2.30, 3., .10, .60, .1, .30]
 def replay(executable, path, bounds):
     rotation, translation = published_pose(yaml.safe_load(DEFAULT_CONFIG.read_text()))
     c = yaml.safe_load(DEFAULT_CONFIG.with_name('r258_chest_geom.yaml').read_text())
-    if not c['apply_output_transform'] or not c['adaptive_ground']:
+    if not c['apply_output_transform'] or not c['adaptive_ground'] or c['confirm_frames'] != 2:
         raise ValueError('expected the adaptive chest configuration')
     scans, clouds, elapsed, modes, counts = [], [], [], Counter(), []
     side_hits = 0
@@ -51,6 +51,11 @@ def replay(executable, path, bounds):
             child.stdin.flush()
             ms, mode, count = struct.unpack('<dII', child.stdout.read(16))
             p = np.frombuffer(child.stdout.read(12*count), '<f4').reshape(count, 3)
+            if not clouds:
+                if count:
+                    raise ValueError('warm-up frame bypassed confirmation')
+                clouds.append((stamp, set()))
+                continue
             elapsed.append(ms)
             counts.append(count)
             modes[['disabled', 'fit', 'held', 'prior'][mode]] += 1
@@ -62,6 +67,8 @@ def replay(executable, path, bounds):
     times = [stamp for stamp, _ in clouds]
     if len(times) != 297 or len(scans) != 198 or times != sorted(set(times)):
         raise ValueError('incomplete recording or unordered depth')
+    # Trial clock begins with the second depth observation, including unmatched scans.
+    scans = [(stamp, keys) for stamp, keys in scans if stamp >= times[1]]
     hits = missing = 0
     for stamp, lidar in scans:
         j = bisect_right(times, stamp) - 1
@@ -71,7 +78,7 @@ def replay(executable, path, bounds):
         else:
             missing += 1
         hits += int(len(lidar | geom) >= 3)
-    return dict(geom=sum(len(g) >= 3 for _, g in clouds), side=side_hits,
+    return dict(frames=len(elapsed), trials=len(scans), geom=sum(len(g) >= 3 for _, g in clouds[1:]), side=side_hits,
                 lidar=sum(len(l) >= 3 for _, l in scans), combined=hits, missing=missing,
                 empty=counts.count(0), capped=counts.count(2000), modes=modes,
                 ms=np.percentile(elapsed, [50, 95, 100]).tolist())
@@ -90,7 +97,8 @@ if __name__ == '__main__':
         result = replay(args.core, path, bounds)
         rows.append(result)
         print(name, json.dumps(result), flush=True)
-    passed = (rows[0]['combined'] == 198 and rows[1]['combined'] == 0
-              and rows[2]['geom'] == 297 and rows[3]['geom'] == rows[3]['side'] == 0
-              and all(r['ms'][1] <= 15 and r['empty'] == 0 and r['modes']['fit'] > 0 for r in rows))
+    passed = (rows[0]['combined'] == rows[0]['trials'] and rows[1]['combined'] == 0
+              and rows[2]['geom'] == 296 and rows[3]['geom'] == rows[3]['side'] == 0
+              and rows[1]['missing'] == 0
+              and all(r['frames'] == 296 and r['trials'] in (197, 198) and r['ms'][1] <= 15 and r['empty'] == 0 and r['modes']['fit'] > 0 for r in rows))
     raise SystemExit(0 if passed else 1)

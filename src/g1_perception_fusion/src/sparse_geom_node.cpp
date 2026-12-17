@@ -230,7 +230,7 @@ class SparseGeomNode {
     const char* mode = ground.mode == GroundMode::FIT ? "FIT" :
                        ground.mode == GroundMode::HELD ? "HELD" :
                        ground.mode == GroundMode::PRIOR ? "PRIOR" : "DISABLED";
-    text << " ground=" << mode << " inliers=" << ground.inliers << "/" << ground.samples
+    text << " stamp_ns=" << output_header_.stamp.toNSec() << " ground=" << mode << " inliers=" << ground.inliers << "/" << ground.samples
          << " plane=" << ground.a << "," << ground.b << "," << ground.c;
     std_msgs::String message;
     message.data = text.str();

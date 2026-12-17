@@ -220,6 +220,36 @@ void smooth_hold_recover() {
           "recover after timeout");
   require(runFloor(core,wall,.5).ground.mode == GroundMode::PRIOR,"discard future plane on clock reset");
 }
+void prior_strip_and_step() {
+  auto cfg = floorConfig();
+  cfg.confirm_frames = 2;
+  SparseGeomSupplement core(cfg);
+  auto frame = floorFrame(.125,-.01);
+  for (int y=0; y<360; ++y)
+    for (int x=0; x<480; ++x)
+      if (x<180 || x>=230) frame[y*480+x]=0;
+  runFloor(core,frame,1);
+  auto result = runFloor(core,frame,1.06);
+  require(result.ground.mode == GroundMode::PRIOR, "partial view must retain prior");
+  for (const auto& p : result.points) require(p.x<2.1, "continuous floor at distance");
+  for (int y=198; y<220; ++y)
+    for (int x=180; x<230; ++x) frame[y*480+x] = 1900;
+  runFloor(core,frame,1.12);
+  result = runFloor(core,frame,1.18);
+  int hits=0;
+  for (const auto& p:result.points)
+    if (std::abs(p.x-1.9)<.001 && p.z>.14 && p.z<.25) ++hits;
+  require(hits>=3,"low step interrupts continuous ground");
+  core.reset();
+  auto raised = floorFrame(0,.13);
+  for (int y=0; y<360; ++y)
+    for (int x=0; x<480; ++x)
+      if (x<180 || x>=230) raised[y*480+x]=0;
+  runFloor(core,raised,2);
+  const auto obstacle = runFloor(core,raised,2.06);
+  require(obstacle.ground.mode == GroundMode::PRIOR && !obstacle.points.empty(),
+          "an elevated horizontal surface must not become ground");
+}
 void cold_start_obstacle() {
   auto c = floorConfig();
   c.confirm_frames = 2;
@@ -228,7 +258,30 @@ void cold_start_obstacle() {
   for (int y=204; y<244; ++y)
     for (int x=210; x<270; ++x) frame[y*480+x] = 1450;
   const auto first = runFloor(core,frame,1);
-  require(first.ground.mode == GroundMode::FIT && !first.points.empty(), "dense target at startup");
+  require(first.ground.mode == GroundMode::FIT && first.points.empty(), "even dense voxels need two frames");
+  const auto second = runFloor(core,frame,1.06);
+  require(second.ground.mode == GroundMode::FIT && !second.points.empty(), "dense target confirmed");
+  // Only the injected patch remains. A fitted slope must never rotate its published XYZ.
+  for (const auto& p : second.points) {
+    near(p.x, 1.45);
+    require(p.z > .18 && p.z < .46, "static base height");
+  }
+  auto fixed = c;
+  fixed.adaptive_ground = false;
+  SparseGeomSupplement baseline(fixed);
+  auto patch = frame;
+  for (int y=0; y<360; ++y)
+    for (int x=0; x<480; ++x)
+      if (x<210 || x>=270 || y<204 || y>=244) patch[y*480+x] = 0;
+  runFloor(baseline, patch, 1);
+  const auto reference = runFloor(baseline, patch, 1.06);
+  require(reference.points.size() == second.points.size(), "only foreground survives");
+  for (std::size_t i=0; i<second.points.size(); ++i) {
+    near(second.points[i].x, reference.points[i].x);
+    near(second.points[i].y, reference.points[i].y);
+    near(second.points[i].z, reference.points[i].z);
+  }
+  require(runFloor(core,frame,2).points.empty(), "gap requires fresh confirmation");
   core.reset();
   std::vector<std::uint16_t> none(frame.size(),0);
   const auto absent = runFloor(core,none,2);
@@ -267,6 +320,7 @@ int main(int argc, char* argv[]) {
   } tests[] = {
     {"plane_limits", plane_limits},
     {"smooth_hold_recover", smooth_hold_recover},
+    {"prior_strip_and_step", prior_strip_and_step},
     {"cold_start_obstacle", cold_start_obstacle},
     {"projection_and_noise", projection_and_noise},
     {"invalid_depths", invalid_depths},
@@ -310,6 +364,6 @@ int main(int argc, char* argv[]) {
       return 1;
     }
   }
-  if (failures == 0) std::cout << "All 12 test groups passed.\n";
+  if (failures == 0) std::cout << "All 13 test groups passed.\n";
   return failures == 0 ? 0 : 1;
 }

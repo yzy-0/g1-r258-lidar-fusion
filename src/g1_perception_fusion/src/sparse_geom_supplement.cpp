@@ -82,19 +82,31 @@ GroundEstimate fitGround(const std::vector<Point3D>& points) {
   return best;
 }
 
-// Project prior +X onto the plane and rotate about the camera's horizontal
-// location. The third coordinate is signed distance to the estimated floor.
-struct LevelFrame {
-  double a, b, c, inv, lateral;
-  explicit LevelFrame(const GroundEstimate& g)
-      : a(g.a), b(g.b), c(g.c), inv(1/std::sqrt(1+a*a+b*b)), lateral(1/std::sqrt(1+b*b)) {}
-  double height(Point3D p) const { return (p.z-a*p.x-b*p.y-c)*inv; }
-  Point3D level(Point3D p, const std::array<double,3>& t) const {
-    const double x=p.x-t[0], y=p.y-t[1], z=p.z-t[2];
-    return {t[0]+((1+b*b)*x-a*b*y+a*z)*inv*lateral,
-            t[1]+(y+b*z)*lateral, height(p)};
+// PRIOR stays static. Reject a continuous floor return only along its own
+// image column, without extrapolating across holes, steps or other columns.
+// The intercept bound applies at base_link x=0, not at the nearest pixel.
+bool onFloorRun(const std::vector<std::uint16_t>& depth, std::size_t width,
+                std::size_t height, std::size_t u, std::size_t v,
+                const CameraIntrinsics& k, const SparseGeomConfig& cfg, Point3D point) {
+  if (v < height/2 || height-v < 80 || std::abs(point.z) > .40) return false;
+  const auto sample = [&](std::size_t row) {
+    const double z = depth[row*width+u]*.001;
+    return toBase(cfg, {(u-k.cx)*z/k.fx, (row-k.cy)*z/k.fy, z});
+  };
+  const auto near = sample(height-1);
+  const double span = point.x-near.x;
+  if (!(near.x > .3 && span >= .65)) return false;
+  const double slope = (point.z-near.z)/span;
+  if (!(std::abs(slope) <= kMaxSlope &&
+        std::abs(near.z-slope*near.x) <= kMaxIntercept)) return false;
+  for (std::size_t row=v; row<height; ++row) {
+    const double z = depth[row*width+u]*.001;
+    if (z < cfg.min_depth_m || z > cfg.max_depth_m) return false;
+    const auto q = sample(row);
+    if (std::abs(q.z-near.z-slope*(q.x-near.x)) > kBand) return false;
   }
-};
+  return true;
+}
 }  // namespace
 
 SparseGeomSupplement::SparseGeomSupplement(SparseGeomConfig config) : config_(config) {
@@ -167,7 +179,6 @@ SparseGeomResult SparseGeomSupplement::process(
       (frame_time_s - last_frame_time_s_) * 1000.0 > config_.depth_max_age_ms) {
     confirmations_.clear();
   }
-  const bool cold_start = !std::isfinite(last_frame_time_s_);
   if (config_.adaptive_ground) {
     std::vector<Point3D> candidates;
     // Uniform subsampling, independent of obstacle masks or evaluation regions.
@@ -199,7 +210,8 @@ SparseGeomResult SparseGeomSupplement::process(
     }
     ground_ = next;
   }
-  const LevelFrame level(ground_);
+  // Only the filter uses distance to the plane. Published coordinates use static TF.
+  const double inv_norm = 1.0 / std::sqrt(1 + ground_.a*ground_.a + ground_.b*ground_.b);
   struct Accumulator { double x = 0, y = 0, z = 0; std::size_t count = 0; };
   std::map<VoxelKey, Accumulator> voxels;
   for (std::size_t v = 0; v < height; ) {
@@ -219,9 +231,12 @@ SparseGeomResult SparseGeomSupplement::process(
         if (!index_ok(ix) || !index_ok(iy) || !index_ok(iz)) {
           return reject(SparseGeomStatus::INVALID_INPUT);
         }
-        const double height_m = level.height(toBase(config_, p));
+        const auto base = toBase(config_, p);
+        const double height_m = residual(ground_, base) * inv_norm;
         if (p.y <= config_.ground_y_max_m &&
-            (!config_.apply_output_transform || height_m >= config_.min_output_height_m)) {
+            (!config_.apply_output_transform || height_m >= config_.min_output_height_m) &&
+            !(ground_.mode == GroundMode::PRIOR &&
+              onFloorRun(depth_mm, width, height, u, v, k, config_, base))) {
           auto& a = voxels[{static_cast<std::int64_t>(ix),
                             static_cast<std::int64_t>(iy), static_cast<std::int64_t>(iz)}];
           a.x += p.x; a.y += p.y; a.z += p.z; ++a.count;
@@ -243,10 +258,7 @@ SparseGeomResult SparseGeomSupplement::process(
     const std::size_t hits = previous == confirmations_.end() ? 1 :
         (previous->second < config_.confirm_frames ? previous->second + 1 : config_.confirm_frames);
     next_confirmations.emplace(entry.first, hits);
-    // Only a dense voxel on a valid first fit may bootstrap a two-frame stream.
-    const bool dense_start = cold_start && ground_.mode == GroundMode::FIT &&
-        config_.confirm_frames == 2 && a.count >= 4 && a.count/2 >= config_.min_points_per_voxel;
-    if ((hits >= config_.confirm_frames || dense_start) && result.points.size() < config_.max_output_points) {
+    if (hits >= config_.confirm_frames && result.points.size() < config_.max_output_points) {
       const double n = static_cast<double>(a.count);
       result.points.push_back({a.x / n, a.y / n, a.z / n});
     }
@@ -256,7 +268,6 @@ SparseGeomResult SparseGeomSupplement::process(
   if (config_.apply_output_transform) {
     for (auto& point : result.points) {
       point = toBase(config_, point);
-      if (config_.adaptive_ground) point = level.level(point, config_.optical_to_output_t);
     }
   }
   return result;
