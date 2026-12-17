@@ -148,6 +148,99 @@ void invalid_output_transform_rejected() {
     require(threw, "invalid rotation must be rejected");
   }
 }
+namespace {
+constexpr CameraIntrinsics kFloorCamera{220, 220, 240, 120};
+SparseGeomConfig floorConfig() {
+  SparseGeomConfig c;
+  c.apply_output_transform = true;
+  c.optical_to_output_R = {0,0,1, -1,0,0, 0,-1,0};
+  c.optical_to_output_t = {0,0,1};
+  c.adaptive_ground = true;
+  c.min_output_height_m = .05;
+  c.confirm_frames = 1;
+  return c;
+}
+std::vector<std::uint16_t> floorFrame(double a, double offset) {
+  std::vector<std::uint16_t> depth(480*360);
+  for (int y = 120; y < 360; ++y) {
+    const double divisor = (y-120)/220.0+a;
+    if (divisor <= 0) continue;
+    const double z = (1-offset)/divisor;
+    if (z > 3.) continue;
+    for (int x = 0; x < 480; ++x)
+      depth[y*480+x] = static_cast<std::uint16_t>(std::round(z*1000));
+  }
+  return depth;
+}
+SparseGeomResult runFloor(SparseGeomSupplement& core, const std::vector<std::uint16_t>& frame, double stamp) {
+  return core.process(frame, 480, 360, kFloorCamera, stamp, stamp);
+}
+void plane_limits() {
+  SparseGeomSupplement core(floorConfig());
+  const auto floor = runFloor(core, floorFrame(.06, -.03), 1);
+  require(floor.ground.mode == GroundMode::FIT && floor.points.empty(), "level floor removed");
+  require(std::abs(floor.ground.a-.06)<.002 && std::abs(floor.ground.c+.03)<.002,
+          "recover ground orientation and height");
+  for (auto bad : {floorFrame(.24,0), floorFrame(0,.15), floorFrame(0,-.12)}) {
+    core.reset();
+    require(runFloor(core,bad,2).ground.mode == GroundMode::PRIOR, "reject steep or elevated plane");
+  }
+  auto small = floorFrame(0,0);
+  for (int i=0; i<480*360; ++i) if (i%480 > 80) small[i] = 0;
+  core.reset();
+  require(runFloor(core,small,3).ground.mode == GroundMode::PRIOR, "reject one-sided support");
+  auto mixed = floorFrame(0,0);
+  const auto upper = floorFrame(0,.18);
+  const auto lower = floorFrame(0,-.16);
+  for (int i=0; i<480*360; ++i) {
+    if ((i%480/12)%3 == 1) mixed[i] = upper[i];
+    if ((i%480/12)%3 == 2) mixed[i] = lower[i];
+  }
+  require(runFloor(core,mixed,4).ground.mode == GroundMode::PRIOR, "reject low consensus");
+}
+void smooth_hold_recover() {
+  SparseGeomSupplement core(floorConfig());
+  const auto a = runFloor(core, floorFrame(.02,0), 1);
+  const auto b = runFloor(core, floorFrame(.08,0), 1.06);
+  require(a.ground.mode == GroundMode::FIT && b.ground.a > .025 && b.ground.a < .045,
+          "damp sudden floor change");
+  const std::vector<std::uint16_t> wall(480*360, 1600);
+  for (double stamp : {1.12,1.25,1.40}) {
+    const auto held = runFloor(core, wall, stamp);
+    require(held.ground.mode == GroundMode::HELD && held.status == SparseGeomStatus::OK &&
+            !held.points.empty(), "occlusion must hold ground and report obstacle");
+    near(held.ground.a,b.ground.a);
+  }
+  const auto prior = runFloor(core,wall,1.48);
+  require(prior.ground.mode == GroundMode::PRIOR && !prior.points.empty(),
+          "timeout must restore prior and preserve wall");
+  near(prior.ground.a,0);
+  const auto recovery = runFloor(core,floorFrame(.06,0),1.55);
+  require(recovery.ground.mode == GroundMode::FIT && std::abs(recovery.ground.a-.06)<.002,
+          "recover after timeout");
+  require(runFloor(core,wall,.5).ground.mode == GroundMode::PRIOR,"discard future plane on clock reset");
+}
+void cold_start_obstacle() {
+  auto c = floorConfig();
+  c.confirm_frames = 2;
+  SparseGeomSupplement core(c);
+  auto frame = floorFrame(.055,0);
+  for (int y=204; y<244; ++y)
+    for (int x=210; x<270; ++x) frame[y*480+x] = 1450;
+  const auto first = runFloor(core,frame,1);
+  require(first.ground.mode == GroundMode::FIT && !first.points.empty(), "dense target at startup");
+  core.reset();
+  std::vector<std::uint16_t> none(frame.size(),0);
+  const auto absent = runFloor(core,none,2);
+  require(absent.ground.mode == GroundMode::PRIOR && absent.ground.samples == 0,
+          "missing floor uses prior");
+  auto invalid = c;
+  invalid.apply_output_transform = false;
+  bool rejected = false;
+  try { SparseGeomSupplement bad(invalid); } catch (const std::invalid_argument&) { rejected = true; }
+  require(rejected, "no ground estimation without a prior");
+}
+}  // namespace
 std::string xml_escape(const std::string& text) {
   std::string escaped;
   for (const char ch : text) {
@@ -172,6 +265,9 @@ int main(int argc, char* argv[]) {
     const char* name;
     void (*run)();
   } tests[] = {
+    {"plane_limits", plane_limits},
+    {"smooth_hold_recover", smooth_hold_recover},
+    {"cold_start_obstacle", cold_start_obstacle},
     {"projection_and_noise", projection_and_noise},
     {"invalid_depths", invalid_depths},
     {"stale_rejection", stale_rejection},
@@ -214,6 +310,6 @@ int main(int argc, char* argv[]) {
       return 1;
     }
   }
-  if (failures == 0) std::cout << "All 9 test groups passed.\n";
+  if (failures == 0) std::cout << "All 12 test groups passed.\n";
   return failures == 0 ? 0 : 1;
 }

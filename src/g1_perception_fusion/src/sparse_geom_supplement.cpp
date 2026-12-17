@@ -1,11 +1,101 @@
 #include "g1_perception_fusion/sparse_geom_supplement.hpp"
 
 #include <utility>
+#include <random>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
 
 namespace g1_perception_fusion {
+
+namespace {
+constexpr double kMaxSlope = 0.2125565616700221;  // tan(12 degrees)
+constexpr double kMaxIntercept = 0.08;
+constexpr double kBand = 0.035;
+constexpr double kHoldSeconds = 0.4;
+
+Point3D toBase(const SparseGeomConfig& cfg, Point3D p) {
+  const auto& r = cfg.optical_to_output_R;
+  const auto& t = cfg.optical_to_output_t;
+  return {r[0]*p.x + r[1]*p.y + r[2]*p.z + t[0],
+          r[3]*p.x + r[4]*p.y + r[5]*p.z + t[1],
+          r[6]*p.x + r[7]*p.y + r[8]*p.z + t[2]};
+}
+
+bool physical(const GroundEstimate& g) {
+  return std::hypot(g.a, g.b) <= kMaxSlope && std::abs(g.c) <= kMaxIntercept;
+}
+
+double residual(const GroundEstimate& g, Point3D p) {
+  return p.z - g.a*p.x - g.b*p.y - g.c;
+}
+
+// A well-supported plane must span both sides and a range of distances.
+// Fit z(x,y) so that a vertical wall cannot supply a valid model.
+GroundEstimate fitGround(const std::vector<Point3D>& points) {
+  GroundEstimate best;
+  best.samples = points.size();
+  if (points.size() < 80) return best;
+  std::minstd_rand rng(258);
+  const auto pick = [&]() { return points[rng() % points.size()]; };
+  for (int trial = 0; trial < 64; ++trial) {
+    const auto p = pick(), q = pick(), r = pick();
+    const double u = q.x-p.x, v = q.y-p.y, w = q.z-p.z;
+    const double x = r.x-p.x, y = r.y-p.y, z = r.z-p.z;
+    const double det = u*y-v*x;
+    if (std::abs(det) < .08) continue;
+    GroundEstimate g;
+    g.a = (w*y-v*z)/det;
+    g.b = (u*z-w*x)/det;
+    g.c = p.z-g.a*p.x-g.b*p.y;
+    if (!physical(g)) continue;
+    g.samples = points.size();
+    for (const auto pt : points) g.inliers += std::abs(residual(g, pt)) <= kBand;
+    if (g.inliers > best.inliers) best = g;
+  }
+  if (best.inliers < 80 || best.inliers < .55*points.size()) return best;
+  // Two centered least-squares refinements, then recheck the final consensus.
+  for (int pass = 0; pass <= 2; ++pass) {
+    double x=0, y=0, z=0, xx=0, xy=0, yy=0, xz=0, yz=0;
+    std::size_t left=0, right=0;
+    best.inliers = 0;
+    for (const auto p : points) {
+      if (std::abs(residual(best,p)) > kBand) continue;
+      ++best.inliers;
+      left += p.y > .20;
+      right += p.y < -.20;
+      x+=p.x; y+=p.y; z+=p.z;
+      xx+=p.x*p.x; xy+=p.x*p.y; yy+=p.y*p.y; xz+=p.x*p.z; yz+=p.y*p.z;
+    }
+    const double n = best.inliers;
+    if (n < 80 || n < .55*points.size() || left < .1*n || right < .1*n) return best;
+    xx-=x*x/n; xy-=x*y/n; yy-=y*y/n; xz-=x*z/n; yz-=y*z/n;
+    const double det=xx*yy-xy*xy;
+    if (yy < .09*n || det < .04*n*yy) return best;
+    if (pass == 2) break;
+    best.a = (xz*yy-yz*xy)/det;
+    best.b = (yz*xx-xz*xy)/det;
+    best.c = (z-best.a*x-best.b*y)/n;
+    if (!physical(best)) return best;
+  }
+  best.mode = GroundMode::FIT;
+  return best;
+}
+
+// Project prior +X onto the plane and rotate about the camera's horizontal
+// location. The third coordinate is signed distance to the estimated floor.
+struct LevelFrame {
+  double a, b, c, inv, lateral;
+  explicit LevelFrame(const GroundEstimate& g)
+      : a(g.a), b(g.b), c(g.c), inv(1/std::sqrt(1+a*a+b*b)), lateral(1/std::sqrt(1+b*b)) {}
+  double height(Point3D p) const { return (p.z-a*p.x-b*p.y-c)*inv; }
+  Point3D level(Point3D p, const std::array<double,3>& t) const {
+    const double x=p.x-t[0], y=p.y-t[1], z=p.z-t[2];
+    return {t[0]+((1+b*b)*x-a*b*y+a*z)*inv*lateral,
+            t[1]+(y+b*z)*lateral, height(p)};
+  }
+};
+}  // namespace
 
 SparseGeomSupplement::SparseGeomSupplement(SparseGeomConfig config) : config_(config) {
   if (!std::isfinite(config.min_depth_m) || config.min_depth_m <= 0 ||
@@ -21,6 +111,9 @@ SparseGeomSupplement::SparseGeomSupplement(SparseGeomConfig config) : config_(co
   if (config.min_output_height_m != -std::numeric_limits<double>::infinity() &&
       (!config.apply_output_transform || !std::isfinite(config.min_output_height_m)))
     throw std::invalid_argument("Height filtering requires a finite threshold and output transform");
+  if (config.adaptive_ground && (!config.apply_output_transform ||
+      !std::isfinite(config.min_output_height_m) || config.min_output_height_m < 0))
+    throw std::invalid_argument("Adaptive ground requires output transform and height threshold");
   if (config.apply_output_transform) {
     for (double value : config.optical_to_output_R) {
       if (!std::isfinite(value)) throw std::invalid_argument("Non-finite output rotation");
@@ -47,6 +140,8 @@ SparseGeomSupplement::SparseGeomSupplement(SparseGeomConfig config) : config_(co
 
 void SparseGeomSupplement::reset() {
   confirmations_.clear();
+  ground_ = {};
+  last_fit_s_ = -std::numeric_limits<double>::infinity();
   last_frame_time_s_ = -std::numeric_limits<double>::infinity();
 }
 
@@ -72,6 +167,39 @@ SparseGeomResult SparseGeomSupplement::process(
       (frame_time_s - last_frame_time_s_) * 1000.0 > config_.depth_max_age_ms) {
     confirmations_.clear();
   }
+  const bool cold_start = !std::isfinite(last_frame_time_s_);
+  if (config_.adaptive_ground) {
+    std::vector<Point3D> candidates;
+    // Uniform subsampling, independent of obstacle masks or evaluation regions.
+    for (std::size_t v = height/2; v < height; v += 12) {
+      for (std::size_t u = 0; u < width; u += 12) {
+        const double z = depth_mm[v*width+u]*.001;
+        if (z < config_.min_depth_m || z > config_.max_depth_m) continue;
+        const auto p = toBase(config_, {(u-k.cx)*z/k.fx, (v-k.cy)*z/k.fy, z});
+        if (p.x > .3 && p.x < 3.5 && std::abs(p.y) < 2.0 && std::abs(p.z) < .40)
+          candidates.push_back(p);
+      }
+    }
+    auto next = fitGround(candidates);
+    const bool recent = frame_time_s > last_frame_time_s_ &&
+                        frame_time_s - last_fit_s_ <= kHoldSeconds;
+    if (next.mode == GroundMode::FIT) {
+      if (recent) {
+        next.a = .75*ground_.a + .25*next.a;
+        next.b = .75*ground_.b + .25*next.b;
+        next.c = .75*ground_.c + .25*next.c;
+      }
+      last_fit_s_ = frame_time_s;
+    } else {
+      next.mode = recent ? GroundMode::HELD : GroundMode::PRIOR;
+      next.a = recent ? ground_.a : 0;
+      next.b = recent ? ground_.b : 0;
+      next.c = recent ? ground_.c : 0;
+      if (!recent) last_fit_s_ = -std::numeric_limits<double>::infinity();
+    }
+    ground_ = next;
+  }
+  const LevelFrame level(ground_);
   struct Accumulator { double x = 0, y = 0, z = 0; std::size_t count = 0; };
   std::map<VoxelKey, Accumulator> voxels;
   for (std::size_t v = 0; v < height; ) {
@@ -91,8 +219,7 @@ SparseGeomResult SparseGeomSupplement::process(
         if (!index_ok(ix) || !index_ok(iy) || !index_ok(iz)) {
           return reject(SparseGeomStatus::INVALID_INPUT);
         }
-        const auto& r = config_.optical_to_output_R;
-        const double height_m = r[6]*p.x + r[7]*p.y + r[8]*p.z + config_.optical_to_output_t[2];
+        const double height_m = level.height(toBase(config_, p));
         if (p.y <= config_.ground_y_max_m &&
             (!config_.apply_output_transform || height_m >= config_.min_output_height_m)) {
           auto& a = voxels[{static_cast<std::int64_t>(ix),
@@ -107,6 +234,7 @@ SparseGeomResult SparseGeomSupplement::process(
     v += config_.stride_px;
   }
   SparseGeomResult result;
+  result.ground = ground_;
   std::map<VoxelKey, std::size_t> next_confirmations;
   for (const auto& entry : voxels) {
     const auto& a = entry.second;
@@ -115,7 +243,10 @@ SparseGeomResult SparseGeomSupplement::process(
     const std::size_t hits = previous == confirmations_.end() ? 1 :
         (previous->second < config_.confirm_frames ? previous->second + 1 : config_.confirm_frames);
     next_confirmations.emplace(entry.first, hits);
-    if (hits >= config_.confirm_frames && result.points.size() < config_.max_output_points) {
+    // Only a dense voxel on a valid first fit may bootstrap a two-frame stream.
+    const bool dense_start = cold_start && ground_.mode == GroundMode::FIT &&
+        config_.confirm_frames == 2 && a.count >= 4 && a.count/2 >= config_.min_points_per_voxel;
+    if ((hits >= config_.confirm_frames || dense_start) && result.points.size() < config_.max_output_points) {
       const double n = static_cast<double>(a.count);
       result.points.push_back({a.x / n, a.y / n, a.z / n});
     }
@@ -123,13 +254,9 @@ SparseGeomResult SparseGeomSupplement::process(
   confirmations_ = std::move(next_confirmations);
   last_frame_time_s_ = frame_time_s;
   if (config_.apply_output_transform) {
-    const auto& r = config_.optical_to_output_R;
-    const auto& t = config_.optical_to_output_t;
     for (auto& point : result.points) {
-      const double x = point.x, y = point.y, z = point.z;
-      point = {r[0] * x + r[1] * y + r[2] * z + t[0],
-               r[3] * x + r[4] * y + r[5] * z + t[1],
-               r[6] * x + r[7] * y + r[8] * z + t[2]};
+      point = toBase(config_, point);
+      if (config_.adaptive_ground) point = level.level(point, config_.optical_to_output_t);
     }
   }
   return result;

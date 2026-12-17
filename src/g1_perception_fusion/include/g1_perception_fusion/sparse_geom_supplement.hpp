@@ -21,6 +21,7 @@ struct SparseGeomConfig {
   std::size_t max_output_points = 2000;
   double depth_max_age_ms = 420.0;
   std::size_t confirm_frames = 2;
+  bool adaptive_ground = false;
   bool apply_output_transform = false;
   // Disabled for optical-only users. Applied to each sample before voxelization.
   double min_output_height_m = -std::numeric_limits<double>::infinity();
@@ -31,9 +32,17 @@ struct SparseGeomConfig {
 struct CameraIntrinsics { double fx, fy, cx, cy; };
 struct Point3D { double x, y, z; };
 enum class SparseGeomStatus { OK, STALE, INVALID_INPUT };
+enum class GroundMode { DISABLED, FIT, HELD, PRIOR };
+struct GroundEstimate {
+  GroundMode mode = GroundMode::DISABLED;
+  // In the prior output frame, ground is z = a*x + b*y + c.
+  double a = 0, b = 0, c = 0;
+  std::size_t samples = 0, inliers = 0;
+};
 struct SparseGeomResult {
   SparseGeomStatus status = SparseGeomStatus::OK;
   std::vector<Point3D> points;
+  GroundEstimate ground;
 };
 
 class SparseGeomSupplement {
@@ -50,6 +59,8 @@ class SparseGeomSupplement {
  private:
   using VoxelKey = std::tuple<std::int64_t, std::int64_t, std::int64_t>;
   SparseGeomConfig config_;
+  GroundEstimate ground_;
+  double last_fit_s_ = -std::numeric_limits<double>::infinity();
   // Consecutive optical-frame voxel hits only, without motion compensation.
   std::map<VoxelKey, std::size_t> confirmations_;
   double last_frame_time_s_ = -std::numeric_limits<double>::infinity();

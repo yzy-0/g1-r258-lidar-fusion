@@ -1,6 +1,7 @@
-# Static level floor. Optical axes are right, down, forward.
+# Adaptive residual plane around the static prior. Optical axes are right, down, forward.
 output_frame_id: base_link
 apply_output_transform: true
+adaptive_ground: true
 min_output_height_m: 0.05
 depth_max_age_ms: 250.0
 optical_to_output_R: [-0.002444256977, -0.056489984901, 0.998400173885, -0.999065215454, 0.043228408145, 0.0, -0.043159250209, -0.997466884831, -0.056542840274]

@@ -81,6 +81,7 @@ class SparseGeomNode {
     c.max_output_points = positiveSize("max_output_points", c.max_output_points);
     c.depth_max_age_ms = parameter<double>("depth_max_age_ms", c.depth_max_age_ms);
     c.confirm_frames = positiveSize("confirm_frames", c.confirm_frames);
+    c.adaptive_ground = parameter<bool>("adaptive_ground", c.adaptive_ground);
     c.apply_output_transform = parameter<bool>("apply_output_transform", c.apply_output_transform);
     const auto rotation = parameter<std::vector<double>>("optical_to_output_R", {});
     const auto translation = parameter<std::vector<double>>("optical_to_output_t", {});
@@ -163,7 +164,7 @@ class SparseGeomNode {
     last_valid_receipt_ = started;
     last_valid_stamp_ = image->header.stamp;
     have_valid_depth_ = true;
-    publish("OK", result.points, age_ms, elapsedMs(started));
+    publish("OK", result.points, age_ms, elapsedMs(started), result.ground);
   }
 
   double currentAgeMs() const {
@@ -196,7 +197,7 @@ class SparseGeomNode {
   }
 
   void publish(const char* status, const std::vector<Point3D>& points,
-               double age_ms, double proc_ms) {
+               double age_ms, double proc_ms, GroundEstimate ground = {}) {
     sensor_msgs::PointCloud2 cloud;
     cloud.header = output_header_;
     if (!output_frame_id_.empty()) cloud.header.frame_id = output_frame_id_;
@@ -226,6 +227,11 @@ class SparseGeomNode {
     text << "status=" << status << " points=" << points.size()
          << std::fixed << std::setprecision(3)
          << " age_ms=" << age_ms << " proc_ms=" << proc_ms;
+    const char* mode = ground.mode == GroundMode::FIT ? "FIT" :
+                       ground.mode == GroundMode::HELD ? "HELD" :
+                       ground.mode == GroundMode::PRIOR ? "PRIOR" : "DISABLED";
+    text << " ground=" << mode << " inliers=" << ground.inliers << "/" << ground.samples
+         << " plane=" << ground.a << "," << ground.b << "," << ground.c;
     std_msgs::String message;
     message.data = text.str();
     status_pub_.publish(message);
