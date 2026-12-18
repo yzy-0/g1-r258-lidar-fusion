@@ -2,9 +2,10 @@
 """Read-only ROS1 segment probe. No images, bags, control or speech output."""
 import argparse
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, deque
 import json
 import math
+import struct
 import time
 
 import numpy as np
@@ -13,6 +14,25 @@ from phase2_obstacle_compare import published_pose, voxel_keys
 
 NS = 10**9
 PREFIX = '/phase2_d70e831'
+
+
+def decode_livox(data):
+    """ROS1 CustomMsg wire layout, after checking the publisher's message MD5."""
+    if len(data) < 36:
+        raise ValueError('short LiDAR header')
+    sec, ns, size = struct.unpack_from('<III', data, 4)
+    if data[16:16+size] != b'livox_frame' or ns >= NS or sec*NS+ns == 0:
+        raise ValueError('unexpected LiDAR frame or time')
+    # Header, timebase, point_num, lidar_id, three reserved bytes, array length.
+    offset = 16 + size + 20
+    if len(data) < offset:
+        raise ValueError('truncated LiDAR message')
+    count, length = struct.unpack_from('<I4xI', data, offset-12)
+    if not count or count != length or len(data) != offset + 19*count:
+        raise ValueError('invalid LiDAR point count')
+    # Each CustomPoint is uint32, three float32 coordinates and three uint8.
+    xyz = np.ndarray((count, 3), dtype='<f4', buffer=data, offset=offset+4, strides=(19, 4))
+    return sec*NS+ns, xyz
 
 
 def timing(start, end, depth, status, clouds, memory):
@@ -62,6 +82,13 @@ def occupied(points, pose, roi):
     return voxel_keys(world, roi, .05)
 
 
+def relative_pose(source, reference):
+    """Express the acquisition pose in the LiDAR scan's level base frame."""
+    dx, dy = source[0] - reference[0], source[1] - reference[1]
+    c, s = math.cos(reference[2]), math.sin(reference[2])
+    return c*dx + s*dy, -s*dx + c*dy, source[2] - reference[2]
+
+
 def occupancy(scans, clouds, odom, roi, scene, corridor=False):
     stamps = [row[0] for row in odom]
     keys = sorted(clouds)
@@ -69,13 +96,16 @@ def occupancy(scans, clouds, odom, roi, scene, corridor=False):
         raise ValueError('missing LiDAR or supplement')
     hits = combined = missing = 0
     for k, points in scans:
-        pose = (0, 0, 0) if corridor else pose_at(odom, stamps, k)
-        lidar = occupied(points, pose, roi)
+        scan_pose = pose_at(odom, stamps, k)
+        lidar = occupied(points, (0, 0, 0) if corridor else scan_pose, roi)
         i = bisect_right(keys, k) - 1
         extra = set()
         if i >= 0 and k - keys[i] <= 120_000_000:
             j = keys[i]
-            extra = occupied(clouds[j][1], pose_at(odom, stamps, j), roi)
+            acquisition = pose_at(odom, stamps, j)
+            if corridor:
+                acquisition = relative_pose(acquisition, scan_pose)
+            extra = occupied(clouds[j][1], acquisition, roi)
         else:
             missing += 1
         hits += len(lidar) >= 3
@@ -132,6 +162,12 @@ def issues(r):
     return flags
 
 
+def moved(origin, current, turn):
+    if turn:
+        return abs(math.remainder(current[3] - origin[3], 2*math.pi)) >= math.radians(3)
+    return math.hypot(current[1]-origin[1], current[2]-origin[2]) >= .06
+
+
 def collect(args):
     import rospy
     from nav_msgs.msg import Odometry
@@ -141,8 +177,9 @@ def collect(args):
     rospy.init_node('phase4_sidecar_probe', anonymous=True, disable_rosout=True)
     if rospy.get_param('/use_sim_time', False):
         raise ValueError('live ROS clock required')
-    depth, odom, scans, memory, errors = [], [], [], [], []
-    status, clouds = {}, {}
+    depth, odom, memory, errors = [], [], [], []
+    scans = deque(maxlen=15*(args.seconds+5))
+    status, clouds, stages, planes = {}, {}, {}, {}
 
     def on_status(m):
         fields = dict(v.split('=', 1) for v in m.data.split() if '=' in v)
@@ -151,6 +188,10 @@ def collect(args):
             errors.append('invalid or stale status')
             return
         status.setdefault(k, fields.get('ground', 'UNKNOWN'))
+        stages.setdefault(k, (float(fields['age_ms']), float(fields['proc_ms'])))
+        if fields.get('ground') == 'FIT':
+            a, b, _ = map(float, fields['plane'].split(','))
+            planes[k] = math.degrees(math.atan(math.hypot(a, b)))
 
     def on_cloud(m):
         received = rospy.Time.now().to_nsec()
@@ -187,13 +228,17 @@ def collect(args):
         r, t = published_pose(config)
 
         def on_lidar(m):
-            if m.header.frame_id != 'livox_frame' or not m.points:
-                errors.append('invalid LiDAR')
+            if m._connection_header.get('md5sum') != CustomMsg._md5sum:
+                errors.append('unexpected LiDAR type')
                 return
-            a = np.array([(p.x, p.y, p.z) for p in m.points], dtype=np.float32)
-            scans.append((m.header.stamp.to_nsec(), (a @ r.T + t).astype(np.float32)))
+            try:
+                k, a = decode_livox(m._buff)
+            except ValueError as exc:
+                errors.append(str(exc))
+                return
+            scans.append((k, (a @ r.T + t).astype(np.float32)))
 
-        subs.append(rospy.Subscriber('/livox/lidar', CustomMsg, on_lidar,
+        subs.append(rospy.Subscriber('/livox/lidar', rospy.AnyMsg, on_lidar,
                                      queue_size=3, buff_size=2097152))
     time.sleep(1)
     if args.segment != 'static':
@@ -202,18 +247,38 @@ def collect(args):
                 or not 0 <= rospy.Time.now().to_nsec() - recent[-1][0] <= 250_000_000
                 or any(mode not in ('FIT', 'HELD') for _, mode in recent)):
             raise SystemExit('NOT READY: verify camera orientation and ground in static mode')
-    start = rospy.Time.now().to_nsec()
-    end = start + args.seconds*NS
-    print('sampling', args.segment, args.seconds, flush=True)
-    until = time.monotonic() + args.seconds + .6
-    warned = False
-    while time.monotonic() < until and not rospy.is_shutdown():
+    def sample_memory():
         with open('/proc/meminfo') as stream:
             mem = int(next(line for line in stream if line.startswith('MemAvailable:')).split()[1])
-        memory.append(mem / 1048576)
-        if len(memory) == 1 or (memory[-1] < 2 <= memory[-2]):
-            print('WARNING' if memory[-1] < 2 else 'INFO',
-                  'MemAvailable GiB', round(memory[-1], 3), flush=True)
+        memory.append((rospy.Time.now().to_nsec(), mem / 1048576))
+        value = memory[-1][1]
+        if len(memory) == 1 or (value < 2 <= memory[-2][1]):
+            print('WARNING' if value < 2 else 'INFO', 'MemAvailable GiB', round(value, 3), flush=True)
+
+    start = rospy.Time.now().to_nsec()
+    if args.wait_motion:
+        if not odom or not depth or not clouds or (args.roi and not scans):
+            raise SystemExit('NOT READY: missing sensor or odometry')
+        origin = odom[-1]
+        deadline = time.monotonic() + args.wait_motion
+        print('ARMED: observing odometry only, no control output', flush=True)
+        while not moved(origin, odom[-1], args.segment == 'turn'):
+            sample_memory()
+            if time.monotonic() >= deadline or rospy.is_shutdown():
+                raise SystemExit('timeout: no confirmed motion')
+            now = rospy.Time.now().to_nsec()
+            recent = list(status.items())[-9:]
+            if (errors or now - odom[-1][0] > NS//2 or now - recent[-1][0] > NS//2
+                    or all(mode == 'PRIOR' for _, mode in recent)):
+                raise SystemExit('not ready while waiting: check ground and sensor streams')
+            time.sleep(.05)
+        start = odom[-1][0] - NS//2
+    end = start + args.seconds*NS
+    print('sampling', args.segment, args.seconds, flush=True)
+    until = time.monotonic() + (end-rospy.Time.now().to_nsec())/NS + .6
+    warned = False
+    while time.monotonic() < until and not rospy.is_shutdown():
+        sample_memory()
         if not warned and status:
             last = next(reversed(status))
             if (rospy.Time.now().to_nsec() - last > 500_000_000
@@ -223,7 +288,15 @@ def collect(args):
         time.sleep(.1)
     for sub in subs:
         sub.unregister()
-    report = timing(start, end, depth, status, clouds, memory)
+    report = timing(start, end, depth, status, clouds,
+                    [value for k, value in memory if start <= k < end])
+    fits = [planes[k] for k in depth if start <= k < end and k in planes]
+    if fits:
+        report['ground_tilt_deg_first_last_max'] = [fits[0], fits[-1], max(fits)]
+    matched = [stages[k] for k in depth if start <= k < end and k in stages]
+    if matched:
+        age, proc = np.percentile(matched, 95, axis=0)
+        report.update(input_age_p95_ms=float(age), processing_p95_ms=float(proc))
     report.update(segment=args.segment, scene=args.scene, duration_s=args.seconds,
                   errors=dict(Counter(errors)), **motion(odom, start, end))
     if args.roi:
@@ -240,10 +313,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--segment', required=True, choices=['static', 'straight', 'stop-go', 'turn', 'low'])
     parser.add_argument('--seconds', type=int, default=10)
+    parser.add_argument('--wait-motion', type=int, default=0, help='wait up to N seconds for odometry motion')
     parser.add_argument('--scene', choices=['unlabelled', 'empty', 'target'], default='unlabelled')
     parser.add_argument('--corridor', action='store_true', help='empty moving base_link ROI only')
     parser.add_argument('--roi', type=float, nargs=6, help='map Xmin Xmax Ymin Ymax, base Zmin Zmax')
     args = parser.parse_args()
+    if not 0 <= args.wait_motion <= 300 or (args.wait_motion and args.segment == 'static'):
+        parser.error('wait-motion requires dynamic segment and 0..300 s')
     if args.corridor and args.scene != 'empty':
         parser.error('moving corridor restricted to empty scene')
     if not 2 <= args.seconds <= 90 or bool(args.roi) != (args.scene != 'unlabelled'):

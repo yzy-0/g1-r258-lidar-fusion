@@ -1,4 +1,5 @@
 import math
+import struct
 from pathlib import Path
 import sys
 import unittest
@@ -6,10 +7,30 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from phase4_sidecar_probe import NS, timing, motion, pose_at, occupancy, issues
+from phase4_sidecar_probe import NS, timing, motion, pose_at, occupancy, issues, decode_livox, moved
 
 
 class SegmentTest(unittest.TestCase):
+    def test_motion_trigger_ignores_jitter_and_wrap(self):
+        start = (0, 7., 8., math.pi-.01)
+        noisy = (NS, 7.01, 7.99, -math.pi+.01)
+        self.assertFalse(moved(start, noisy, False))
+        self.assertFalse(moved(start, noisy, True))
+        self.assertTrue(moved(start, (NS, 7.07, 8., 0), False))
+        self.assertTrue(moved(start, (NS, 7., 8., -math.pi+.08), True))
+
+    def test_livox_wire_and_invalid_counts(self):
+        header = struct.pack('<IIII11sQIB3sI', 1, 7, 23, 11, b'livox_frame', 4, 2, 0, b'abc', 2)
+        payload = struct.pack('<IfffBBB', 9, 1, 2, 3, 4, 5, 6)
+        payload += struct.pack('<IfffBBB', 10, 7, 8, 9, 0, 0, 0)
+        k, xyz = decode_livox(header + payload)
+        self.assertEqual(k, 7*NS+23)
+        np.testing.assert_array_equal(xyz, [[1,2,3], [7,8,9]])
+        for bad in (header[:10], header + payload[:-1], header.replace(b'livox', b'other') + payload,
+                    header[:-4] + struct.pack('<I', 3) + payload):
+            with self.assertRaises(ValueError):
+                decode_livox(bad)
+
     def setUp(self):
         self.depth = list(range(NS, 11*NS, NS//10))
         self.states = dict.fromkeys(self.depth, 'FIT')
@@ -89,6 +110,23 @@ class SegmentTest(unittest.TestCase):
                       [.6, 1.8, -.4, .4, .1, .3], 'empty', corridor=True)
         self.assertEqual(r['false_positive_scans'], 1)
         self.assertEqual(r['roi_frame'], 'base_link')
+
+    def test_supplement_only_corridor_hit_far_from_map_origin(self):
+        k = 5*NS
+        trace = [(t, 7., 8., math.pi) for t, *_ in self.trace]
+        p = np.array([[1., y, .2] for y in (.01, .11, .21)])
+        r = occupancy([(k, np.empty((0, 3)))], {k:(0, p)}, trace,
+                      [.6, 1.8, -.4, .4, .1, .3], 'empty', corridor=True)
+        self.assertEqual((r['lidar_hits'], r['false_positive_scans']), (0, 1))
+
+    def test_corridor_compensates_translation_and_yaw(self):
+        j, k = NS, NS+NS//10
+        trace = [(j, 7., 7., math.pi/2), (k, 7., 7.05, math.pi/2+.1),
+                 (k+NS//10, 7., 7.1, math.pi/2+.2)]
+        p = np.array([[1.05, y, .2] for y in (.01, .11, .21)])
+        r = occupancy([(k, np.empty((0, 3)))], {j:(0, p)}, trace,
+                      [.99, 1.02, -.10, .12, .1, .3], 'empty', corridor=True)
+        self.assertEqual(r['false_positive_scans'], 1)
 
 
 if __name__ == '__main__':
