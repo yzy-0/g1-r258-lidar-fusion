@@ -85,9 +85,12 @@ class R258Yolov7DemoNode {
       const auto& box = detection.bbox;
       g1_vision_frontends::Box input{box.center.x - box.size_x / 2.0, box.center.y - box.size_y / 2.0,
                                      box.size_x, box.size_y};
-      const auto estimate = g1_vision_frontends::estimate(depth_data, depth_->width, depth_->height, input);
       g1_perception_msgs::SemanticObject2D object;
       object.label = detection.header.frame_id.empty() ? "unknown" : detection.header.frame_id;
+      g1_vision_frontends::Config depth_config;
+      if (object.label == "person") depth_config.roi_margin_ratio = 0.30;
+      const auto estimate = g1_vision_frontends::estimate(
+          depth_data, depth_->width, depth_->height, input, depth_config);
       object.class_id = detection.results.empty() ? 0U : static_cast<std::uint32_t>(std::max<std::int64_t>(0, detection.results.front().id));
       object.score = detection.results.empty() ? -1.0F : static_cast<float>(detection.results.front().score);
       object.bbox.x_offset = static_cast<std::uint32_t>(std::max(0.0, estimate.box.x));

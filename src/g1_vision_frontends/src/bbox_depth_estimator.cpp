@@ -47,7 +47,65 @@ void text(Image& a,int x,int y,const std::string& s){
 }
 void filledRect(Image& a,int x,int y,int w,int h,int r,int g,int b){for(int yy=0;yy<h;++yy)for(int xx=0;xx<w;++xx)pixel(a,x+xx,y+yy,r,g,b);}
 }
-Estimate estimate(const std::vector<uint16_t>&d,size_t w,size_t h,Box b,const Config&c){Estimate o;if(!w||!h||w>SIZE_MAX/h||d.size()<w*h||!c.stride_px||(c.coord_mode!="auto"&&c.coord_mode!="pixel"&&c.coord_mode!="normalized"))return o;if(c.coord_mode=="normalized"||(c.coord_mode=="auto"&&std::max({fabs(b.x),fabs(b.y),fabs(b.width),fabs(b.height)})<=1.05)){b.x*=w;b.width*=w;b.y*=h;b.height*=h;}double x0=std::clamp(b.x,0.,double(w)),y0=std::clamp(b.y,0.,double(h)),x1=std::clamp(b.x+b.width,0.,double(w)),y1=std::clamp(b.y+b.height,0.,double(h));o.box={x0,y0,std::max(0.,x1-x0),std::max(0.,y1-y0)};if(x1<=x0||y1<=y0)return o;int l=int(ceil(x0+(x1-x0)*c.roi_margin_ratio)),r=int(floor(x1-(x1-x0)*c.roi_margin_ratio)),t=int(ceil(y0+(y1-y0)*c.roi_margin_ratio)),bt=int(floor(y1-(y1-y0)*c.roi_margin_ratio));size_t area=0;std::vector<double> z;for(int y=t;y<bt;y+=int(c.stride_px))for(int x=l;x<r;x+=int(c.stride_px)){++area;uint16_t mm=d[size_t(y)*w+x];double m=mm/1000.;if(mm&&m>=c.min_depth_m&&m<=c.max_depth_m)z.push_back(m);}o.valid_points=z.size();o.valid_ratio=area?double(z.size())/area:0;if(z.size()<c.min_valid_points||o.valid_ratio<c.min_valid_ratio)return o;std::sort(z.begin(),z.end());double seed=z[(z.size()-1)/4];std::vector<double> f;for(double v:z)if(v>=seed-c.cluster_band_m&&v<=seed+c.cluster_band_m)f.push_back(v);if(f.empty())return o;std::sort(f.begin(),f.end());o.has_distance=true;o.distance_m=f.size()%2?f[f.size()/2]:(f[f.size()/2-1]+f[f.size()/2])/2;return o;}
+Estimate estimate(const std::vector<uint16_t>& d, size_t w, size_t h, Box b, const Config& c) {
+ Estimate o;
+ if (!w || !h || w > SIZE_MAX / h || d.size() < w * h || !c.stride_px ||
+     !std::isfinite(c.min_cluster_ratio) || c.min_cluster_ratio <= 0.0 ||
+     c.min_cluster_ratio > 1.0 ||
+     (c.coord_mode != "auto" && c.coord_mode != "pixel" && c.coord_mode != "normalized")) return o;
+ if (c.coord_mode == "normalized" ||
+     (c.coord_mode == "auto" && std::max({fabs(b.x), fabs(b.y), fabs(b.width), fabs(b.height)}) <= 1.05)) {
+  b.x *= w; b.width *= w; b.y *= h; b.height *= h;
+ }
+ const double x0 = std::clamp(b.x, 0.0, double(w));
+ const double y0 = std::clamp(b.y, 0.0, double(h));
+ const double x1 = std::clamp(b.x + b.width, 0.0, double(w));
+ const double y1 = std::clamp(b.y + b.height, 0.0, double(h));
+ o.box = {x0, y0, std::max(0.0, x1-x0), std::max(0.0, y1-y0)};
+ if (x1 <= x0 || y1 <= y0) return o;
+ const int left = int(ceil(x0 + (x1-x0)*c.roi_margin_ratio));
+ const int right = int(floor(x1 - (x1-x0)*c.roi_margin_ratio));
+ const int top = int(ceil(y0 + (y1-y0)*c.roi_margin_ratio));
+ const int bottom = int(floor(y1 - (y1-y0)*c.roi_margin_ratio));
+ size_t area = 0;
+ std::vector<double> z;
+ for (int y=top; y<bottom; y+=int(c.stride_px)) {
+  for (int x=left; x<right; x+=int(c.stride_px)) {
+   ++area;
+   const uint16_t mm = d[size_t(y)*w + size_t(x)];
+   const double meters = mm / 1000.0;
+   if (mm && meters >= c.min_depth_m && meters <= c.max_depth_m) z.push_back(meters);
+  }
+ }
+ o.valid_points = z.size();
+ o.valid_ratio = area ? double(z.size()) / double(area) : 0.0;
+ if (z.empty() || z.size() < c.min_valid_points || o.valid_ratio < c.min_valid_ratio) return o;
+ std::sort(z.begin(), z.end());
+
+ const size_t required = std::max(c.min_valid_points,
+     size_t(std::ceil(double(area) * c.min_cluster_ratio)));
+ auto first = z.cbegin();
+ const auto countCluster = [&](auto start) {
+  return size_t(std::upper_bound(start, z.cend(), *start + c.cluster_band_m) - start);
+ };
+ size_t count = countCluster(first);
+ if (count < required) {
+  // Retry once for isolated near-camera returns only. A weak person at
+  // normal range must block the wall even if just one pixel survived.
+  constexpr double maxFlypointM = 0.50;
+  constexpr double maxRecoveryM = 3.0;  // Limit only the retry to the near field.
+  if (!count || count >= c.min_valid_points || count > 2 || count > z.size() / 20 ||
+      z[count - 1] > maxFlypointM) return o;
+  first += count;
+  if (*first > maxRecoveryM) return o;
+  count = countCluster(first);
+  if (count < required) return o;
+ }
+ const auto mid = first + count / 2;
+ o.distance_m = (count % 2) ? *mid : (*(mid - 1) + *mid) * 0.5;
+ o.has_distance = true;
+ return o;
+}
 bool render(Image&a,const std::vector<Detection>&ds,const std::string&info){
  if(!a.width||!a.height||a.step<a.width*3||a.data.size()<a.step*a.height)return false;
  auto drawLabel=[&](int x,int y,const std::string& label){
