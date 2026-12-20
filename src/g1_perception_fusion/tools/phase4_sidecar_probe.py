@@ -168,6 +168,55 @@ def moved(origin, current, turn):
     return math.hypot(current[1]-origin[1], current[2]-origin[2]) >= .06
 
 
+def active_bounds(odom, start, end, turn):
+    """Diagnostic interval from first to last moving 0.5 s window, including stops."""
+    ts = [r[0] for r in odom]
+    grid = list(range(start, end, NS//10))
+    poses = [(k, *pose_at(odom, ts, k)) for k in grid]
+    moving = [i for i in range(len(poses)-5) if moved(poses[i], poses[i+5], turn)]
+    if not moving:
+        return None
+    return grid[moving[0]], grid[moving[-1]+5]
+
+
+def lidar_grade(points):
+    """Forward grade of near-floor returns, in the frozen base_link transform."""
+    x, y, z = points.T
+    floor = points[(x > .6) & (x < 1.9) & (abs(y) < .9) & (abs(z) < .1)]
+    if len(floor) < 100:
+        return None
+    design = np.c_[floor[:, :2], np.ones(len(floor))]
+    mask = np.ones(len(floor), dtype=bool)
+    for _ in range(3):
+        coeff, _, rank, _ = np.linalg.lstsq(design[mask], floor[mask, 2], rcond=None)
+        mask = abs(design @ coeff - floor[:, 2]) <= .035
+        if rank < 3 or mask.sum() < max(100, .55*len(floor)):
+            return None
+    if np.ptp(floor[mask, 0]) < .5 or np.ptp(floor[mask, 1]) < .5:
+        return None
+    return math.degrees(math.atan(coeff[0]))
+
+
+def grade_delta(scans, grades):
+    """Signed FIT minus LiDAR pitch. No imputation for HELD or PRIOR."""
+    keys = sorted(grades)
+    diffs = []
+    for k, cloud in scans:
+        i = bisect_right(keys, k)
+        near = keys[max(0, i-1):i+1]
+        if not near:
+            continue
+        j = min(near, key=lambda stamp: abs(stamp-k))
+        if abs(k-j) > 50_000_000:
+            continue
+        angle = lidar_grade(cloud)
+        if angle is not None:
+            diffs.append(grades[j]-angle)
+    return dict(pitch_pairs=len(diffs),
+                pitch_delta_deg_min_p05_med_p95_max=(
+                    np.percentile(diffs, [0, 5, 50, 95, 100]).tolist() if diffs else None))
+
+
 def collect(args):
     import rospy
     from nav_msgs.msg import Odometry
@@ -180,6 +229,7 @@ def collect(args):
     depth, odom, memory, errors = [], [], [], []
     scans = deque(maxlen=15*(args.seconds+5))
     status, clouds, stages, planes = {}, {}, {}, {}
+    grades = {}
 
     def on_status(m):
         fields = dict(v.split('=', 1) for v in m.data.split() if '=' in v)
@@ -192,6 +242,7 @@ def collect(args):
         if fields.get('ground') == 'FIT':
             a, b, _ = map(float, fields['plane'].split(','))
             planes[k] = math.degrees(math.atan(math.hypot(a, b)))
+            grades[k] = math.degrees(math.atan(a))
 
     def on_cloud(m):
         received = rospy.Time.now().to_nsec()
@@ -306,6 +357,26 @@ def collect(args):
                 or any(b <= a for a, b in zip(times[1:-1], times[2:-1]))):
             raise ValueError('LiDAR clock or coverage gap')
         report.update(occupancy(selected, clouds, odom, args.roi, args.scene, args.corridor))
+        report.update(grade_delta(selected, {k: v for k, v in grades.items() if start <= k < end}))
+        ts = [row[0] for row in odom]
+        active = active_bounds(odom, start, end, args.segment == 'turn')
+        if active is not None:
+            lo, hi = active
+            subset = [(k, a) for k, a in selected if lo <= k < hi]
+            diag = timing(lo, hi, depth, status, clouds, [v for k, v in memory if lo <= k < hi])
+            diag.update(offset_s=(lo-start)/NS, duration_s=(hi-lo)/NS)
+            diag.update(grade_delta(subset, {k:v for k, v in grades.items() if lo <= k < hi}))
+            if subset:
+                diag.update(occupancy(subset, clouds, odom, args.roi, args.scene, args.corridor))
+            report['active'] = diag
+        elif args.segment != 'static':
+            report['errors']['no_motion_window'] = 1
+        first = pose_at(odom, ts, start)
+        last = pose_at(odom, ts, end-NS//10)
+        report['forward_lateral_yaw_rad'] = relative_pose(last, first)
+        report['trace_xy_yaw_deg_1hz'] = [
+            [round(x, 3), round(y, 3), round(math.degrees(yaw), 2)]
+            for x, y, yaw in (pose_at(odom, ts, k) for k in range(start, end, NS))]
     return report
 
 

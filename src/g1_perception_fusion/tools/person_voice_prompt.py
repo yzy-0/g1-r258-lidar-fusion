@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone, default-off pluggable person voice prompt module (Stage 1A).
+"""Standalone, default-off pluggable person voice prompt module.
 
 Subscribes to ``TrackedObject3DArray`` (default ``/perception/tracked_objects_3d``)
 and emits a low-priority, expiring voice prompt only when a fresh, valid
@@ -17,17 +17,19 @@ Safety & arbitration guarantees:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 import queue
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
+from guide_prompt_adapter import GuideInteractionLock, GuideSpeechBackend, OBSTRUCTED_TEXT
+
 
 DEFAULT_TOPIC = "/perception/tracked_objects_3d"
 DEFAULT_FRAME_ID = "base_link"
-DEFAULT_PROMPT_TEXT = "你好，请留意前方通行"
+DEFAULT_PROMPT_TEXT = OBSTRUCTED_TEXT
 
 
 @dataclass(frozen=True)
@@ -173,11 +175,13 @@ class PersonPromptStateMachine:
             return False
         if now_s - msg_stamp_s > cfg.max_msg_age_s or msg_stamp_s - now_s > cfg.max_msg_age_s:
             return False
+        if track.valid_until_s < 0:
+            return False
         if track.valid_until_s > 0.0:
-            if now_s > track.valid_until_s:
+            if now_s >= track.valid_until_s:
                 return False
         else:
-            if now_s > msg_stamp_s + cfg.fallback_ttl_s:
+            if now_s >= msg_stamp_s + cfg.fallback_ttl_s:
                 return False
         if not (cfg.x_min_m <= track.x_m <= cfg.x_max_m):
             return False
@@ -210,12 +214,13 @@ class PersonPromptStateMachine:
                 self.reset_streaks()
         self._last_msg_stamp_s = msg_stamp_s
 
-        qualifying: List[int] = []
+        deadlines: Dict[int, float] = {}
         for track in tracks:
             if self._is_fresh_and_valid(track, msg_stamp_s, now_s):
-                qualifying.append(track.object_id)
+                until = track.valid_until_s or msg_stamp_s + cfg.fallback_ttl_s
+                deadlines[track.object_id] = min(until, deadlines.get(track.object_id, until))
 
-        qualifying_set = set(qualifying)
+        qualifying_set = set(deadlines)
         # Drop streaks for tracks no longer qualifying in this frame.
         for obj_id in list(self._streak_start_s.keys()):
             if obj_id not in qualifying_set:
@@ -241,7 +246,8 @@ class PersonPromptStateMachine:
                     object_id=obj_id,
                     text=cfg.prompt_text,
                     created_at_s=now_s,
-                    expires_at_s=now_s + cfg.request_ttl_s,
+                    expires_at_s=min(now_s + cfg.request_ttl_s, deadlines[obj_id],
+                                     msg_stamp_s + cfg.max_msg_age_s),
                     priority="low",
                 )
         return emitted
@@ -297,7 +303,7 @@ class AsyncPromptDispatcher:
     def process_one(self, request: PromptRequest) -> str:
         """Attempt to deliver one request synchronously. Returns outcome tag."""
         now_s = self._clock()
-        if now_s > request.expires_at_s:
+        if not request.created_at_s <= now_s < request.expires_at_s:
             self.dropped_expired += 1
             return "expired"
         if not self._lock.try_acquire(self.OWNER):
@@ -305,13 +311,19 @@ class AsyncPromptDispatcher:
             return "busy"
         try:
             # Re-verify expiry after acquiring the lock.
-            if self._clock() > request.expires_at_s:
+            base = time.monotonic()
+            now = self._clock()
+            if not now_s <= now < request.expires_at_s:
                 self.dropped_expired += 1
                 return "expired"
+            if isinstance(self._backend, GuideSpeechBackend):
+                self._backend.set_deadline(base + (request.expires_at_s - now))
             ok = self._backend.speak(request.text)
             if ok:
                 self.spoken_count += 1
                 return "spoken"
+            return "backend_failed"
+        except (OSError, RuntimeError):
             return "backend_failed"
         finally:
             self._lock.release(self.OWNER)
@@ -353,13 +365,13 @@ def _ros_msg_to_tracks(msg: object) -> Tuple[str, float, List[TrackSample]]:
 
 
 def main() -> None:
-    """Optional ROS1 standalone node wrapper (default off; no audio output until wired)."""
+    """Use ~enabled:=true and ~backend:=guide only with the opt-in voice host."""
     import rospy
     from g1_perception_msgs.msg import TrackedObject3DArray
 
     rospy.init_node("person_voice_prompt_node", anonymous=False)
     config = PromptConfig(
-        enabled=bool(rospy.get_param("~enabled", False)),
+        enabled=rospy.get_param("~enabled", False) is True,
         topic=str(rospy.get_param("~topic", DEFAULT_TOPIC)),
         frame_id=str(rospy.get_param("~frame_id", DEFAULT_FRAME_ID)),
         x_min_m=float(rospy.get_param("~x_min_m", 0.6)),
@@ -374,14 +386,19 @@ def main() -> None:
         rospy.spin()
         return
 
-    rospy.logwarn(
-        "person_voice_prompt_node Stage 1A uses FakeSpeechBackend/FakeInteractionLock; "
-        "wire real TTS backend and guide interaction_lock in Stage 1B."
-    )
+    mode = rospy.get_param("~backend", "fake")
+    if mode == "guide" and not rospy.get_param("/use_sim_time", False):
+        lock = GuideInteractionLock()
+        backend = GuideSpeechBackend(lock, config.prompt_text)
+    elif mode == "fake":
+        lock, backend = FakeInteractionLock(), FakeSpeechBackend()
+    else:
+        rospy.logerr("Unsupported voice backend or simulated clock. Staying silent.")
+        return
     machine = PersonPromptStateMachine(config)
     dispatcher = AsyncPromptDispatcher(
-        lock=FakeInteractionLock(),
-        backend=FakeSpeechBackend(),
+        lock=lock,
+        backend=backend,
         clock=lambda: rospy.Time.now().to_sec(),
         max_queue_size=config.max_queue_size,
     )
