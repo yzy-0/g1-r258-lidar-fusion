@@ -6,6 +6,7 @@ opt-in interface, not a socket already supplied by G1. No daemon startup,
 device access, tour queue writes, interrupts or fallback audio here.
 """
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -99,11 +100,14 @@ def _busy(app, *, own_clip=False):
 async def _play_obstructed(app, reader, deadline):
     """Reuse the host's verified recording without creating a navigation ticket."""
     nav = getattr(app, "nav_alert", None)
-    if (nav is None or nav.mode != "play" or not nav.timing_validated
+    confirmed = getattr(app, 'person_confirmed_pcm', None)
+    if (nav is None or nav.mode != "play" or not (nav.timing_validated or confirmed)
             or nav.policy.kind or nav.policy.pending or nav.policy.active):
         return b"D"
     loop = asyncio.get_running_loop()
     phrase, pcm = await loop.run_in_executor(None, nav.assets.load, "obstructed")
+    if confirmed and hashlib.sha256(pcm).hexdigest() != confirmed:
+        return b'D'
     if (phrase != OBSTRUCTED_TEXT or not isinstance(pcm, bytes) or len(pcm) % 2
             or not 0 < len(pcm) <= 48000 * min(2., nav.policy.config.short_clip_seconds)
             or app.config.tts_sample_rate != 24000):
@@ -116,7 +120,7 @@ async def _play_obstructed(app, reader, deadline):
     def allowed():
         return (app.speaking and not _busy(app, own_clip=True)
                 and not (nav.policy.kind or nav.policy.pending or nav.policy.active)
-                and nav.mode == "play" and nav.timing_validated
+                and nav.mode == "play" and (nav.timing_validated or confirmed)
                 and (started or time.monotonic() < deadline))
 
     started = False
@@ -200,10 +204,30 @@ async def start_prompt_server(app, text=OBSTRUCTED_TEXT, *, enabled=False):
     if not text.strip() or "\n" in text or len(text.encode("utf8")) > 192:
         raise ValueError("invalid agreed prompt")
 
+    active = set()
+    closing = False
+
     async def accept(reader, writer):
-        if not _same_user(writer.get_extra_info("socket")):
+        if closing or not _same_user(writer.get_extra_info("socket")):
             writer.close()
             return
-        await serve_prompt(app, reader, writer, text)
+        task = asyncio.current_task()
+        active.add(task)
+        try:
+            await serve_prompt(app, reader, writer, text)
+        finally:
+            active.remove(task)
 
-    return await asyncio.start_unix_server(accept, ADDRESS, limit=256)
+    server = await asyncio.start_unix_server(accept, ADDRESS, limit=256)
+
+    class PromptServer:
+        def close(self):
+            nonlocal closing
+            closing = True
+            server.close()
+
+        async def wait_closed(self):
+            await server.wait_closed()
+            await asyncio.gather(*active)
+
+    return PromptServer()

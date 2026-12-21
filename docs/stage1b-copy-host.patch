@@ -1,0 +1,42 @@
+--- a/delivery_tools/voice_stack.py
++++ b/delivery_tools/voice_stack.py
+@@ -143,0 +144 @@
++    prompt = field_test and os.environ.get('PERSON_VOICE_PROMPT_ENABLED') == '1'
+@@ -151,0 +153,2 @@
++               PERSON_VOICE_PROMPT_ENABLED='1' if prompt else '0',
++               PERSON_VOICE_CONFIRMED_PCM='7d21568bc4d254debe4a9404cf03f7ad069e62df4b1a28cf091ee1bb817ac773' if prompt else '',
+--- a/voice_backend/app/voice_runtime/robot_voice.py
++++ b/voice_backend/app/voice_runtime/robot_voice.py
+@@ -1240,0 +1241,20 @@
++    async def _start_person_prompt(self):
++        self._person_server = None
++        if os.getenv('PERSON_VOICE_PROMPT_ENABLED', '0') != '1':
++            return
++        from app.voice_runtime.guide_prompt_adapter import start_prompt_server
++        if (self.nav_alert is None or self.nav_alert.mode != 'play'
++                or not self.audio.unitree_output or self.audio.output_rate != 16000
++                or self.audio.playback_speed != 1.0):
++            raise RuntimeError('Unconfirmed Stage 1B audio path')
++        self.person_confirmed_pcm = os.environ['PERSON_VOICE_CONFIRMED_PCM']
++        if not self.person_confirmed_pcm:
++            raise RuntimeError('No confirmed Stage 1B recording')
++        self._person_server = await start_prompt_server(self, enabled=True)
++
++    async def _stop_person_prompt(self):
++        if self._person_server is not None:
++            self._person_server.close()
++            await self._person_server.wait_closed()
++            self._person_server = None
++
+@@ -1246,0 +1267,7 @@
++        await self._start_person_prompt()
++        try:
++            await self._run_voice_session()
++        finally:
++            await self._stop_person_prompt()
++
++    async def _run_voice_session(self):
+@@ -1354,0 +1382 @@
++            await self._stop_person_prompt()
+@@ -1755,0 +1784 @@
++            await self._stop_person_prompt()

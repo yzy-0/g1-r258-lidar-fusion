@@ -322,6 +322,17 @@ class TestVoiceHost(unittest.IsolatedAsyncioTestCase):
         writer.close.assert_called_once_with()
         writer.write.assert_not_called()
 
+    async def test_confirmation_only_covers_one_clip(self):
+        import hashlib
+        nav = self.configure_clip()
+        nav.timing_validated = False
+        self.app.person_confirmed_pcm = hashlib.sha256(bytes(4800)).hexdigest()
+        self.assertEqual(await self.clip_request(), b'LS')
+        self.assertFalse(nav.timing_validated)
+        nav.assets.load.return_value = (guide.OBSTRUCTED_TEXT, bytes(4802))
+        self.assertEqual(await self.clip_request(), b'LD')
+        self.assertEqual(self.app.audio.play_guarded.await_count, 2)
+
     async def test_clip_yields_to_tour_and_navigation(self):
         nav = self.configure_clip()
         self.app.speaking = True
