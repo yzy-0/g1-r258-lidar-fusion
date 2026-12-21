@@ -6,6 +6,7 @@ opt-in interface, not a socket already supplied by G1. No daemon startup,
 device access, tour queue writes, interrupts or fallback audio here.
 """
 import asyncio
+import logging
 import math
 import os
 import socket
@@ -13,6 +14,7 @@ import struct
 import time
 
 
+LOGGER = logging.getLogger(__name__)
 HANDSHAKE = .1
 PLAY_TIMEOUT = 6.
 MAX_TTL = 1.
@@ -23,6 +25,10 @@ OBSTRUCTED_TEXT = "请让一下，谢谢。"
 def _same_user(sock):
     creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
     return struct.unpack("3i", creds)[1] == os.geteuid()
+
+
+class _SpeechBackendError(Exception):
+    pass
 
 
 class GuideInteractionLock:
@@ -37,7 +43,8 @@ class GuideInteractionLock:
             return False
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        except OSError:
+        except OSError as exc:
+            LOGGER.warning('Prompt socket unavailable: %s', type(exc).__name__)
             return False
         try:
             sock.settimeout(HANDSHAKE)
@@ -46,8 +53,8 @@ class GuideInteractionLock:
                 self.connection = sock
                 self.owner = owner
                 return True
-        except OSError:
-            pass
+        except OSError as exc:
+            LOGGER.warning('Prompt handshake failed: %s', type(exc).__name__)
         sock.close()
         return False
 
@@ -77,7 +84,8 @@ class GuideSpeechBackend:
             sock.sendall(struct.pack("!d", deadline) + text.encode("utf8") + b"\n")
             sock.settimeout(PLAY_TIMEOUT + HANDSHAKE)
             return sock.recv(1) == b"S"
-        except OSError:
+        except OSError as exc:
+            LOGGER.warning('Prompt delivery failed: %s', type(exc).__name__)
             return False
 
 
@@ -164,7 +172,10 @@ async def _lease(app, reader, writer, text):
         app.speaking = True
         try:
             # Same task throughout: ReentrantAsyncLock identifies its owner by task.
-            await app._play_tts_wav(text)
+            try:
+                await app._play_tts_wav(text)
+            except RuntimeError as exc:
+                raise _SpeechBackendError from exc
             return b"S" if getattr(app, "played_pcm_bytes", 0) > before else b"D"
         finally:
             app.speaking = False
@@ -175,9 +186,10 @@ async def serve_prompt(app, reader, writer, text):
         result = await asyncio.wait_for(_lease(app, reader, writer, text), PLAY_TIMEOUT)
         writer.write(result)
         await writer.drain()
-    except Exception:
-        # A closed connection is a dropped request. No retry or audio fallback.
-        pass
+    except _SpeechBackendError as exc:
+        LOGGER.error('Prompt TTS failed: %s', type(exc.__cause__).__name__)
+    except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as exc:
+        LOGGER.warning('Prompt dropped: %s', type(exc).__name__)
     finally:
         writer.close()
 

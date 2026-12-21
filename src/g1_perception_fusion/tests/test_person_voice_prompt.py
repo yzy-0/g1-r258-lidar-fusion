@@ -302,6 +302,26 @@ class TestVoiceHost(unittest.IsolatedAsyncioTestCase):
         self.app._play_tts_wav.assert_not_awaited()
         self.assertFalse(self.app.interaction_lock.locked())
 
+    async def test_partial_handshake_is_logged_and_closed(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'private')
+        reader.feed_eof()
+        writer = Mock()
+        with self.assertLogs(guide.__name__, level='WARNING') as logs:
+            await guide.serve_prompt(self.app, reader, writer, guide.OBSTRUCTED_TEXT)
+        self.assertIn('IncompleteReadError', logs.output[0])
+        self.assertNotIn('private', logs.output[0])
+        writer.close.assert_called_once_with()
+        self.assertFalse(self.app.interaction_lock.locked())
+
+    async def test_unexpected_host_failure_propagates_and_closes(self):
+        writer = Mock()
+        with patch.object(guide, '_lease', AsyncMock(side_effect=RuntimeError('host'))):
+            with self.assertRaisesRegex(RuntimeError, 'host'):
+                await guide.serve_prompt(self.app, Mock(), writer, guide.OBSTRUCTED_TEXT)
+        writer.close.assert_called_once_with()
+        writer.write.assert_not_called()
+
     async def test_clip_yields_to_tour_and_navigation(self):
         nav = self.configure_clip()
         self.app.speaking = True
