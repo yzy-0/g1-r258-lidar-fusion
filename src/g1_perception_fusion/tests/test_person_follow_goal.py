@@ -1,0 +1,506 @@
+"""TASK-026 phase-1 shadow person-follow node: pure-Python tests.
+
+No ROS master, robot, network, or real control topic is used.  These tests
+specifically pin the phase-1 safety boundaries (watchdog stale detection,
+latched cancels, shadow-topic whitelist, odom bracket limits, point-cloud
+proxy clearance/backoff and goal-event counters).
+"""
+
+import ast
+import math
+import sys
+import unittest
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import person_follow_goal_node as pf
+
+
+FAR_MAP = [(10.0, 10.0), (11.0, 10.0)]
+
+
+def obs(object_id=1, x=2.0, y=0.0, label="person", valid=True, frame="base_link", score=0.9):
+    return pf.PersonObservation(object_id=object_id, label=label, is_valid=valid,
+                                frame_id=frame, x_m=x, y_m=y, score=score)
+
+
+class Sim:
+    """Small deterministic driver: feeds odom/map/tracks in chronological order."""
+
+    def __init__(self, t0=100.0, **cfg_kwargs):
+        kwargs = dict(enabled=True, dry_run=True)
+        kwargs.update(cfg_kwargs)
+        self.cfg = pf.PersonFollowConfig(**kwargs)
+        self.core = pf.PersonFollowCore(self.cfg)
+        self.core.on_command("arm", t0 - 0.2)
+        self._odom_next = t0 - 0.5
+        self.t = t0 - 0.5
+
+    def add_odom_to(self, t, x=0.0, y=0.0, yaw=0.0):
+        # Include one sample after t as well so that stamp t is bracketed.
+        while self._odom_next <= t + 0.025:
+            self.core.on_odom(pf.OdomSample.from_xy_yaw(self._odom_next, x, y, yaw))
+            self._odom_next += 0.02
+
+    def feed(self, t, people, map_points=None, update_map=True):
+        self.add_odom_to(t)
+        if update_map:
+            self.core.on_map_cloud(t, "map", FAR_MAP if map_points is None else map_points)
+        self.core.on_tracks(people, "base_link", t, t)
+        self.t = t
+
+    def tick(self, t):
+        self.add_odom_to(t)
+        self.core.tick(t)
+        self.t = t
+
+
+def enroll(sim, t0=100.0, person_id=1, x=2.0, y=0.0, extra=()):
+    """Feed 1.0 s of 20 Hz stable in-zone frames; returns the final t."""
+    t = t0
+    for i in range(21):
+        t = round(t0 + i * 0.05, 6)
+        sim.feed(t, [obs(person_id, x, y)] + list(extra))
+    return t
+
+
+class CommandAndConfigTests(unittest.TestCase):
+    def test_defaults_disabled_and_dry_run(self):
+        cfg = pf.PersonFollowConfig()
+        self.assertFalse(cfg.enabled)
+        self.assertTrue(cfg.dry_run)
+        core = pf.PersonFollowCore(cfg)
+        self.assertFalse(core.active)
+        self.assertEqual(core.on_command("arm", 100.0), "REJECTED:DISABLED")
+        self.assertEqual(core.state, pf.IDLE)
+        self.assertEqual(core.pop_shadow_goals(), [])
+
+    def test_dry_run_must_be_strict_true(self):
+        for bad in (False, 1, "true", None):
+            cfg = pf.PersonFollowConfig(enabled=True, dry_run=bad)
+            with self.assertRaises(ValueError):
+                cfg.validate()
+        pf.PersonFollowConfig(enabled=True, dry_run=True).validate()
+
+    def test_shadow_topic_whitelist(self):
+        self.assertEqual(pf.validate_shadow_topic("/person_follow/goal_shadow"), "/person_follow/goal_shadow")
+        for bad in ("/move_base_simple/goal", "/task/stop", "/control/cmd_vel", "person_follow/x",
+                    "/person_follow/", "/person_follow/bad topic", 123):
+            with self.assertRaises(ValueError):
+                pf.validate_shadow_topic(bad)
+
+    def test_static_no_real_control_publishers(self):
+        source = Path(pf.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        forbidden_literals = ("/move_base_simple/goal", "/task/stop", "/navigation/goal_context",
+                              "/planner/global_path_ros", "/control/cmd_vel")
+        publisher_calls = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for bad in forbidden_literals:
+                    self.assertNotIn(bad, node.value)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "Publisher":
+                    publisher_calls += 1
+                    self.assertTrue(node.args and not isinstance(node.args[0], ast.Constant),
+                                    "publisher topic must come from validated variable, not literal")
+                self.assertNotIn(node.func.attr, ("ServiceProxy", "SimpleActionClient", "ActionClient", "SimpleClient"))
+        self.assertEqual(publisher_calls, 2)
+        # The disabled path must occur in source before any Publisher is created.
+        self.assertLess(source.index("if not cfg.enabled:"), source.index("rospy.Publisher("))
+
+    def test_commands_enum_ack_and_latch(self):
+        core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        self.assertEqual(core.state, pf.IDLE)
+        self.assertEqual(core.on_command("arm", 1.0), "ACCEPTED")
+        self.assertEqual(core.state, pf.ARMED)
+        seq = core.state_seq
+        self.assertEqual(core.on_command("arm", 1.1), "ACCEPTED")
+        self.assertEqual(core.state_seq, seq)
+        self.assertEqual(core.on_command("arm", 1.2), "ACCEPTED")
+        self.assertEqual(core.on_command("cancel", 1.3), "ACCEPTED")
+        self.assertEqual(core.state, pf.CANCEL_MANUAL)
+        self.assertEqual(core.on_command("arm", 1.4), "REJECTED:USE_RELOCK_OR_DISARM")
+        self.assertEqual(core.state, pf.CANCEL_MANUAL)
+        self.assertEqual(core.on_command("relock", 1.5), "ACCEPTED")
+        self.assertEqual(core.state, pf.ARMED)
+        self.assertEqual(core.on_command("disarm", 1.6), "ACCEPTED")
+        self.assertEqual(core.state, pf.IDLE)
+        self.assertEqual(core.on_command("bogus", 1.7), "REJECTED:UNKNOWN_COMMAND")
+        self.assertEqual(core.state, pf.IDLE)
+        self.assertEqual(core.on_command("  disarm \n", 1.8), "ACCEPTED")
+        status = core.status_dict(1.9)
+        self.assertEqual(status["last_command"], "disarm")
+        self.assertEqual(status["last_command_result"], "ACCEPTED")
+        self.assertIn("state_seq", status)
+        self.assertIn("state_reason", status)
+
+    def test_cancel_latched_even_when_condition_disappears(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()  # drain the enrollment goal
+        # force too-close latch
+        sim.feed(sim.t + 0.05, [obs(1, 1.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_TOO_CLOSE)
+        # Same fresh person at a safe distance must NOT auto-resume.
+        sim.feed(sim.t + 0.05, [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_TOO_CLOSE)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+        self.assertEqual(sim.core.on_command("relock", sim.t + 0.1), "ACCEPTED")
+        self.assertEqual(sim.core.state, pf.ARMED)
+
+
+class EnrollmentTests(unittest.TestCase):
+    def test_single_front_person_enrolls_after_one_second(self):
+        sim = Sim()
+        t = enroll(sim, t0=100.0)
+        self.assertAlmostEqual(t, 101.0)
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.locked_id, 1)
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        self.assertEqual(sim.core.would_be_supersede_count, 0)
+        goals = sim.core.pop_shadow_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertAlmostEqual(goals[0].x_m, 0.5, places=6)
+        self.assertAlmostEqual(goals[0].y_m, 0.0, places=6)
+        self.assertAlmostEqual(goals[0].stamp_s, 101.0, places=6)
+
+    def test_enrollment_not_before_confirmation(self):
+        sim = Sim()
+        for i in range(19):  # 100.00 .. 100.90 -> 0.90 s
+            sim.feed(round(100.0 + i * 0.05, 6), [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.ARMED)
+        self.assertEqual(sim.core.locked_id, None)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+
+    def test_two_people_in_zone_reject_enrollment(self):
+        sim = Sim()
+        for i in range(21):
+            t = round(100.0 + i * 0.05, 6)
+            sim.feed(t, [obs(1, 2.0, 0.0), obs(2, 1.8, 0.3)])
+        self.assertEqual(sim.core.state, pf.ARMED)
+        self.assertIsNone(sim.core.locked_id)
+
+    def test_second_person_outside_zone_but_within_ambiguity_blocks_enroll(self):
+        sim = Sim()
+        for i in range(21):
+            t = round(100.0 + i * 0.05, 6)
+            sim.feed(t, [obs(1, 2.19, 0.49), obs(2, 2.19, 1.04)])  # second is outside |y|<=0.5, dist .55
+        self.assertEqual(sim.core.state, pf.ARMED)
+        self.assertIsNone(sim.core.locked_id)
+
+    def test_gap_over_max_frame_gap_resets_enrollment_timer(self):
+        sim = Sim()
+        t = 100.0
+        for i in range(10):  # 0.45 s
+            sim.feed(round(100.0 + i * 0.05, 6), [obs(1, 2.0, 0.0)])
+        t = 100.50  # gap 0.30 > 0.25 s from last stamp at 100.45
+        for i in range(10):  # another 0.45 s: not yet 1.0 from reset
+            sim.feed(round(t + i * 0.05, 6), [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.ARMED)
+
+    def test_enroll_zone_avoids_too_close(self):
+        with self.assertRaises(ValueError):
+            pf.PersonFollowConfig(enabled=True, dry_run=True, enroll_x_min_m=1.0).validate()
+
+    def test_non_person_or_invalid_or_wrong_frame_ignored(self):
+        sim = Sim()
+        for i in range(21):
+            t = round(100.0 + i * 0.05, 6)
+            sim.feed(t, [obs(1, 2.0, 0.0, label="chair"), obs(2, 2.0, 0.0, valid=False),
+                         obs(3, 2.0, 0.0, frame="camera_link")])
+        self.assertEqual(sim.core.state, pf.ARMED)
+
+
+class WatchdogAndLossTests(unittest.TestCase):
+    def test_timer_triggers_stale_without_new_track_callbacks(self):
+        sim = Sim()
+        last_t = enroll(sim)  # state FOLLOWING, last track stamp 101.0
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        sim.core.tick(101.249)
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        sim.core.tick(101.251)
+        self.assertEqual(sim.core.state, pf.CANCEL_STALE)
+        self.assertEqual(sim.core.state_reason, "TRACK_FRAME_TIMEOUT")
+
+    def test_frame_age_boundaries_are_inclusive_ok_at_250(self):
+        sim = Sim()
+        enroll(sim)
+        # A 250 ms-old message is still usable; 251 ms is stale.
+        sim.add_odom_to(101.3)
+        sim.core.on_map_cloud(101.25, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 2.0, 0.0)], "base_link", 101.0, 101.25)
+        self.assertNotEqual(sim.core.state, pf.CANCEL_STALE)
+        sim.add_odom_to(101.5)
+        sim.core.on_map_cloud(101.25, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 2.0, 0.0)], "base_link", 101.0, 101.251)
+        self.assertEqual(sim.core.state, pf.CANCEL_STALE)
+
+    def test_short_missing_is_hold_pending_and_recovers_same_id(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        sim.feed(101.05, [])
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "LOST_PENDING")
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+        sim.feed(101.20, [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.locked_id, 1)
+
+    def test_lost_at_030_latches_and_does_not_autoresume(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        for k in range(1, 9):
+            sim.feed(round(101.0 + k * 0.05, 6), [])  # first empty at 101.05
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        self.assertIsNone(sim.core.locked_id)
+        self.assertEqual(sim.core.lost_05s_counterfactual, 0)
+        # same-id person comes back later: must NOT auto resume
+        sim.feed(101.65, [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+        sim.tick(101.70)
+        self.assertGreaterEqual(sim.core.lost_05s_counterfactual, 1)
+
+    def test_new_id_never_auto_reassociates(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        sim.feed(101.05, [obs(2, 2.0, 0.0)])  # different id, same place
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "LOST_PENDING")
+        self.assertIsNone(sim.core.locked_id if sim.core.locked_id == 2 else None)  # never locked to id 2
+        for k in range(2, 9):
+            sim.feed(round(101.0 + k * 0.05, 6), [obs(2, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+
+    def test_lost_timer_only_via_tick_after_stream_continues(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        sim.feed(101.05, [])  # missing starts
+        for k in range(1, 6):
+            sim.feed(round(101.05 + k * 0.05, 6), [])
+        self.assertEqual(sim.core.state, pf.HOLD)
+        sim.tick(101.36)  # timer-only path; no track callback at this time
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+
+    def test_second_person_within_radius_is_ambiguous_latch(self):
+        sim = Sim()
+        enroll(sim)
+        sim.feed(101.05, [obs(1, 2.0, 0.0), obs(2, 2.5, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_AMBIGUOUS)
+        sim.feed(101.15, [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_AMBIGUOUS)
+
+    def test_far_and_too_close_bounds(self):
+        for x, state in ((1.05, pf.CANCEL_TOO_CLOSE), (3.6, pf.CANCEL_FAR)):
+            sim = Sim()
+            enroll(sim)
+            sim.feed(101.05, [obs(1, x, 0.0)])
+            self.assertEqual(sim.core.state, state)
+
+
+class OdomAndMapTests(unittest.TestCase):
+    def test_odom_interpolation_and_no_extrapolation(self):
+        core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        core.on_odom(pf.OdomSample.from_xy_yaw(1.0, 0.0, 0.0, 0.0))
+        core.on_odom(pf.OdomSample.from_xy_yaw(1.1, 1.0, 0.0, 0.2))
+        out = core._interpolate_odom(1.04)
+        self.assertIsNotNone(out)
+        self.assertAlmostEqual(out.x_m, 0.4, places=6)
+        self.assertAlmostEqual(out.yaw_rad, 0.08, places=6)
+        self.assertAlmostEqual(core.odom_dt_ms, 40.0, places=3)
+        self.assertAlmostEqual(core.odom_bracket_gap_ms, 100.0, places=3)
+        self.assertIsNone(core._interpolate_odom(0.9))   # no backward extrapolation
+        self.assertIsNone(core._interpolate_odom(1.2))   # no forward extrapolation
+
+    def test_odom_nearest_and_bracket_limits(self):
+        core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        core.on_odom(pf.OdomSample.from_xy_yaw(1.0, 0.0, 0.0, 0.0))
+        core.on_odom(pf.OdomSample.from_xy_yaw(1.2, 1.0, 0.0, 0.0))
+        self.assertIsNone(core._interpolate_odom(1.1))  # nearest 100 ms > 50 ms
+        self.assertIsNotNone(core._interpolate_odom(1.04))  # nearest 40 ms, bracket 200 ms
+        core2 = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        core2.on_odom(pf.OdomSample.from_xy_yaw(1.0, 0.0, 0.0, 0.0))
+        core2.on_odom(pf.OdomSample.from_xy_yaw(1.3, 1.0, 0.0, 0.0))
+        self.assertIsNone(core2._interpolate_odom(1.03))  # nearest 30 ms but bracket 300 ms > 200 ms
+
+    def test_odom_rejects_bad_frame_nan_nonunit_and_out_of_order(self):
+        core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        good = pf.OdomSample.from_xy_yaw(1.0, 0.0, 0.0, 0.0)
+        self.assertTrue(core.on_odom(good))
+        bad_frame = pf.OdomSample.from_xy_yaw(1.1, 0.0, 0.0, 0.0, frame_id="odom")
+        self.assertFalse(core.on_odom(bad_frame))
+        bad_nan = pf.OdomSample.from_xy_yaw(1.2, float("nan"), 0.0, 0.0)
+        self.assertFalse(core.on_odom(bad_nan))
+        bad_q = pf.OdomSample(stamp_s=1.3, x_m=0.0, y_m=0.0, qx=0.0, qy=0.0, qz=0.0, qw=0.9)
+        self.assertFalse(core.on_odom(bad_q))
+        self.assertFalse(core.on_odom(pf.OdomSample.from_xy_yaw(0.9, 0.0, 0.0, 0.0)))
+        self.assertEqual(len(core._odom_history), 1)
+        self.assertEqual(core._odom_error, "OUT_OF_ORDER_ODOM")
+
+    def test_stale_map_fails_closed_not_reused(self):
+        sim = Sim()
+        enroll(sim)  # last map at 101.0
+        sim.add_odom_to(101.3)
+        # fresh track frame but do NOT update map: map age 300 ms > 250 ms
+        sim.core.on_tracks([obs(1, 2.0, 0.0)], "base_link", 101.3, 101.3)
+        self.assertEqual(sim.core.state, pf.CANCEL_STALE)
+        self.assertEqual(sim.core.state_reason, "MAP_STALE")
+
+    def test_bad_or_empty_map_invalidates_old_cloud(self):
+        for args, expect in (((101.00, "base_link", FAR_MAP), False),
+                             ((101.00, "map", []), False),
+                             ((101.00, "map", [(float("nan"), 0.0)]), False),
+                             ((101.00, "map", FAR_MAP), True)):
+            sim = Sim()
+            enroll(sim)
+            sim.add_odom_to(101.05)
+            ok = sim.core.on_map_cloud(args[0], args[1], args[2])
+            self.assertEqual(ok, expect)
+        sim = Sim()
+        enroll(sim)
+        sim.add_odom_to(101.05)
+        sim.core.on_map_cloud(101.05, "base_link", FAR_MAP)
+        sim.core.on_tracks([obs(1, 2.0, 0.0)], "base_link", 101.05, 101.05)
+        self.assertEqual(sim.core.state, pf.CANCEL_STALE)
+
+    def test_map_stale_tick_with_fresh_track_frame(self):
+        sim = Sim()
+        enroll(sim)
+        # fresh track frames keep frame age below 250 ms, but map is not updated
+        for k in range(1, 7):
+            t = round(101.0 + k * 0.05, 6)
+            sim.add_odom_to(t)
+            sim.core.on_tracks([obs(1, 2.0, 0.0)], "base_link", t, t)
+            if sim.core.state == pf.CANCEL_STALE:
+                break
+        self.assertEqual(sim.core.state, pf.CANCEL_STALE)
+
+    def test_odom_bracket_wait_defers_then_recovers_without_extrapolation(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        last_odom = sim.core._odom_history[-1].stamp_s
+        stamp = last_odom + 0.005  # no odom sample after this stamp yet
+        sim.core.on_map_cloud(stamp, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 3.0, 0.0)], "base_link", stamp, stamp)
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "WAITING_FOR_ODOM")
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+        # The next odom sample supplies the upper bracket; retry resolves it.
+        sim.add_odom_to(stamp + 0.005)
+        sim.core.tick(stamp + 0.005)
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+
+    def test_unresolved_odom_wait_becomes_stale_at_frame_timeout(self):
+        sim = Sim()
+        enroll(sim)
+        last_odom = sim.core._odom_history[-1].stamp_s
+        stamp = last_odom + 0.005
+        sim.core.on_map_cloud(stamp, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 2.0, 0.0)], "base_link", stamp, stamp)
+        self.assertEqual(sim.core.state_reason, "WAITING_FOR_ODOM")
+        sim.core.tick(stamp + 0.251)
+        self.assertEqual(sim.core.state, pf.CANCEL_STALE)
+
+
+class GoalThrottleAndFallbackTests(unittest.TestCase):
+    def test_both_displacement_and_interval_required_and_counters(self):
+        sim = Sim()
+        enroll(sim)  # goal #1 at t=101.0, target (0.5,0) for person (2.0,0)
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        sim.core.pop_shadow_goals()
+        # Person moves to x=2.8 -> target x=1.3, displacement .8 m <1.0: no new goal.
+        for k in range(1, 5):
+            t = round(101.0 + k * 0.05, 6)
+            sim.feed(t, [obs(1, 2.8, 0.0)])
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+        # At t=101.25 person already at x=3.0 -> target x=1.5, delta 1.0m from 0.5;
+        # however dt=.25<1.0, so still no goal.
+        sim.feed(101.25, [obs(1, 3.0, 0.0)])
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        # Advance past 102.0: target displacement still 1.0 m and dt>=1.0 -> goal #2.
+        sim.feed(102.01, [obs(1, 3.0, 0.0)])
+        self.assertEqual(sim.core.would_be_goal_count, 2)
+        self.assertEqual(sim.core.would_be_supersede_count, 1)
+        goals = sim.core.pop_shadow_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertAlmostEqual(goals[0].x_m, 1.5, places=6)
+        self.assertAlmostEqual(goals[0].stamp_s, 102.01, places=6)
+
+    def test_goal_timestamp_is_source_header_not_arrival(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        t = 101.1
+        sim.add_odom_to(t)
+        sim.core.on_map_cloud(t, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 3.0, 0.0)], "base_link", t, t + 0.07)  # now != stamp
+        # just verify stamp stored from header; no goal yet (dt .1)
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        sim.add_odom_to(102.1)
+        sim.core.on_map_cloud(102.1, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 3.0, 0.0)], "base_link", 102.1, 102.17)
+        self.assertEqual(sim.core.would_be_goal_count, 2)
+        g = sim.core.pop_shadow_goals()[0]
+        self.assertAlmostEqual(g.stamp_s, 102.1, places=6)
+
+    def test_clearance_blocked_triggers_fallback_toward_robot(self):
+        # robot at (0,0), person at (3,0), original target (1.5,0) is blocked by point (1.5,0.1)
+        sim = Sim()
+        enroll(sim)  # enrollment placeholder needs the person in the front zone
+        sim.core.pop_shadow_goals()
+        for i in range(20):
+            sim.feed(round(101.05 + i * 0.05, 6), [obs(1, 3.0, 0.0)], map_points=[(1.5, 0.1)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertIsNotNone(sim.core.blocked_backoff_m)
+        self.assertGreater(sim.core.blocked_backoff_m, 0.0)
+        self.assertLess(sim.core.blocked_backoff["fallback_x"], 1.3)
+        self.assertGreater(sim.core.blocked_backoff["fallback_x"], 0.45)
+        self.assertEqual(sim.core.blocked_backoff["guard_kind"], pf.GUARD_KIND)
+        self.assertGreaterEqual(sim.core.map_clearance_m, sim.cfg.min_clearance_m)
+
+    def test_no_free_target_on_line_latches_blocked(self):
+        # margin leaves no room: original target blocked, s_max=3-1.4=1.6, band [1.5,1.6]
+        sim = Sim(fallback_robot_margin_m=1.4)
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        sim.feed(101.05, [obs(1, 3.0, 0.0)], map_points=[(1.5, 0.1)])
+        self.assertEqual(sim.core.state, pf.CANCEL_BLOCKED)
+        self.assertIsNone(sim.core.locked_id)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+
+    def test_goal_yaw_points_from_target_to_person(self):
+        sim = Sim()
+        enroll(sim)
+        g = sim.core.pop_shadow_goals()[0]
+        # robot (0,0), person (2,0) -> target (0.5,0), yaw points +x toward person = 0
+        self.assertAlmostEqual(g.yaw_rad, 0.0, places=6)
+        self.assertEqual(g.target_id, 1)
+
+    def test_status_dict_has_required_safety_fields(self):
+        sim = Sim()
+        enroll(sim)
+        status = sim.core.status_dict(101.05)
+        for key in ("state", "state_seq", "state_reason", "locked_id", "d_person", "frame_age_ms",
+                    "odom_dt_ms", "map_age_ms", "guard_kind", "blocked_backoff_m",
+                    "would_be_goal_count", "would_be_supersede_count", "lost_05s_counterfactual",
+                    "last_command", "last_command_result", "last_command_time_s",
+                    "enabled", "dry_run"):
+            self.assertIn(key, status)
+        self.assertEqual(status["guard_kind"], "pointcloud_proxy")
+        self.assertEqual(status["enabled"], True)
+        self.assertEqual(status["dry_run"], True)
+        self.assertIn("hypothetical", status["would_be_supersede_note"])
+
+
+if __name__ == "__main__":
+    unittest.main()

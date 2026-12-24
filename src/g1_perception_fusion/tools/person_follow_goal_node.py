@@ -1,0 +1,1105 @@
+#!/usr/bin/env python3
+"""TASK-026 phase-1 SHADOW person-follow node.
+
+Pure-Python state machine / odometry interpolation / point-cloud clearance proxy
+plus a very thin ROS1 wrapper.  The only publishers this file is allowed to
+create are under ``/person_follow/``.  Phase 1 requires ``dry_run`` to be True
+and never creates a publisher for any real navigation, braking, voice, or
+control topic.
+
+The point-cloud guard is a *proxy*: it checks nearest-point proximity to the
+flattened ``/map_pointcloud`` in map XY and is NOT a GridMap occupancy,
+inflation, unknown-space, or footprint query.  It is for offline/shadow
+evidence only.
+
+Run with e.g.::
+
+    python3 person_follow_goal_node.py __name:=person_follow_goal_node \\
+        _enabled:=true _dry_run:=true
+
+The pure core has no ROS imports and is importable on any platform.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from bisect import bisect_left
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Protocol, Sequence, Tuple
+
+SHADOW_TOPIC_PREFIX = "/person_follow/"
+DEFAULT_GOAL_SHADOW_TOPIC = "/person_follow/goal_shadow"
+DEFAULT_STATUS_TOPIC = "/person_follow/status"
+DEFAULT_COMMAND_TOPIC = "/person_follow/command"
+GUARD_KIND = "pointcloud_proxy"
+COMMANDS = ("arm", "relock", "cancel", "disarm")
+
+# States
+IDLE = "IDLE"
+ARMED = "ARMED"
+ENROLLED = "ENROLLED"
+FOLLOWING = "FOLLOWING"
+HOLD = "HOLD"
+CANCEL_MANUAL = "CANCEL_MANUAL"
+CANCEL_TOO_CLOSE = "CANCEL_TOO_CLOSE"
+CANCEL_LOST = "CANCEL_LOST"
+CANCEL_AMBIGUOUS = "CANCEL_AMBIGUOUS"
+CANCEL_FAR = "CANCEL_FAR"
+CANCEL_STALE = "CANCEL_STALE"
+CANCEL_BLOCKED = "CANCEL_BLOCKED"
+LOCKED_STATES = (ENROLLED, FOLLOWING, HOLD)
+CANCEL_STATES = (
+    CANCEL_MANUAL,
+    CANCEL_TOO_CLOSE,
+    CANCEL_LOST,
+    CANCEL_AMBIGUOUS,
+    CANCEL_FAR,
+    CANCEL_STALE,
+    CANCEL_BLOCKED,
+)
+
+
+def validate_shadow_topic(topic: str) -> str:
+    """Return ``topic`` iff it is safely inside the shadow-only prefix."""
+    if not isinstance(topic, str) or not topic.startswith(SHADOW_TOPIC_PREFIX):
+        raise ValueError("phase-1 output topic must start with %s: %r" % (SHADOW_TOPIC_PREFIX, topic))
+    if topic == SHADOW_TOPIC_PREFIX or any(ch.isspace() for ch in topic):
+        raise ValueError("invalid shadow topic: %r" % (topic,))
+    return topic
+
+
+def _finite(value: object) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _finite_or_none(value: Optional[float]) -> Optional[float]:
+    if value is None or not _finite(value):
+        return None
+    return float(value)
+
+
+@dataclass(frozen=True)
+class PersonFollowConfig:
+    """All numeric parameters are validated before a core is created."""
+
+    enabled: bool = False
+    dry_run: bool = True
+
+    # Enrollment placeholder (phase 1 only).
+    enroll_x_min_m: float = 1.2
+    enroll_x_max_m: float = 2.2
+    enroll_y_abs_max_m: float = 0.5
+    confirm_duration_s: float = 1.0
+    enroll_max_frame_gap_s: float = 0.25
+
+    # Freshness / loss / ambiguity / distance zones.
+    frame_max_age_s: float = 0.25
+    lost_timeout_s: float = 0.3
+    counterfactual_lost_timeout_s: float = 0.5
+    ambiguity_radius_m: float = 0.6
+    too_close_m: float = 1.1
+    hold_max_m: float = 1.6
+    follow_max_m: float = 3.5
+
+    # Goal point / throttle.
+    goal_offset_m: float = 1.5
+    goal_min_displacement_m: float = 1.0
+    goal_min_interval_s: float = 1.0
+
+    # Odom interpolation limits.
+    odom_history_s: float = 2.0
+    odom_max_nearest_dt_s: float = 0.05
+    odom_max_bracket_gap_s: float = 0.20
+    odom_stale_timeout_s: float = 0.25
+
+    # Point-cloud clearance proxy and fallback geometry.
+    map_max_age_s: float = 0.25
+    min_clearance_m: float = 0.25
+    fallback_robot_margin_m: float = 0.45
+    fallback_min_person_distance_m: float = 1.1
+    fallback_step_m: float = 0.04
+
+    # Status publication (node layer uses this; core ignores it).
+    status_period_s: float = 0.2
+
+    def validate(self) -> None:
+        if self.dry_run is not True:
+            raise ValueError("phase-1 requires dry_run is True (strictly)")
+        numeric_positive = (
+            "confirm_duration_s", "enroll_max_frame_gap_s", "frame_max_age_s",
+            "lost_timeout_s", "counterfactual_lost_timeout_s", "ambiguity_radius_m",
+            "too_close_m", "hold_max_m", "follow_max_m", "goal_offset_m",
+            "goal_min_displacement_m", "goal_min_interval_s", "odom_history_s",
+            "odom_max_nearest_dt_s", "odom_max_bracket_gap_s", "odom_stale_timeout_s",
+            "map_max_age_s", "min_clearance_m", "fallback_robot_margin_m",
+            "fallback_min_person_distance_m", "fallback_step_m", "status_period_s",
+        )
+        for name in numeric_positive:
+            if not _finite(getattr(self, name)) or float(getattr(self, name)) <= 0.0:
+                raise ValueError("invalid %s" % name)
+        for name in ("enroll_x_min_m", "enroll_x_max_m", "enroll_y_abs_max_m"):
+            if not _finite(getattr(self, name)):
+                raise ValueError("invalid %s" % name)
+        if not (0.0 < self.too_close_m < self.hold_max_m < self.follow_max_m):
+            raise ValueError("distance thresholds must satisfy too_close < hold_max < follow_max")
+        if not (0.0 < self.enroll_x_min_m <= self.enroll_x_max_m):
+            raise ValueError("invalid enrollment X range")
+        if self.enroll_x_min_m < self.too_close_m:
+            raise ValueError("enrollment X range must not overlap the too-close zone")
+        if self.odom_history_s < self.odom_max_bracket_gap_s:
+            raise ValueError("odom_history_s must cover odom_max_bracket_gap_s")
+        if self.counterfactual_lost_timeout_s <= self.lost_timeout_s:
+            raise ValueError("counterfactual timeout must exceed lost_timeout_s")
+        if self.goal_offset_m <= 0.0 or self.min_clearance_m <= 0.0:
+            raise ValueError("invalid goal/clearance distance")
+
+
+@dataclass(frozen=True)
+class PersonObservation:
+    object_id: int
+    label: str
+    is_valid: bool
+    frame_id: str
+    x_m: float
+    y_m: float
+    score: float = 0.0
+
+
+@dataclass(frozen=True)
+class OdomSample:
+    stamp_s: float
+    x_m: float
+    y_m: float
+    qx: float
+    qy: float
+    qz: float
+    qw: float
+    frame_id: str = "map"
+    child_frame_id: str = "base_link"
+
+    @classmethod
+    def from_xy_yaw(cls, stamp_s: float, x_m: float, y_m: float, yaw_rad: float,
+                    frame_id: str = "map", child_frame_id: str = "base_link") -> "OdomSample":
+        return cls(stamp_s=float(stamp_s), x_m=float(x_m), y_m=float(y_m),
+                   qx=0.0, qy=0.0, qz=math.sin(float(yaw_rad) / 2.0),
+                   qw=math.cos(float(yaw_rad) / 2.0),
+                   frame_id=str(frame_id), child_frame_id=str(child_frame_id))
+
+    def valid(self) -> bool:
+        if not _finite(self.stamp_s) or float(self.stamp_s) <= 0.0:
+            return False
+        if not all(_finite(v) for v in (self.x_m, self.y_m, self.qx, self.qy, self.qz, self.qw)):
+            return False
+        if self.frame_id != "map" or self.child_frame_id != "base_link":
+            return False
+        norm = math.sqrt(self.qx * self.qx + self.qy * self.qy + self.qz * self.qz + self.qw * self.qw)
+        return _finite(norm) and abs(norm - 1.0) <= 1e-3
+
+    @property
+    def yaw_rad(self) -> float:
+        qx, qy, qz, qw = self.qx, self.qy, self.qz, self.qw
+        return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+
+@dataclass(frozen=True)
+class EnrollEvent:
+    """Structured event produced by an enrollment trigger implementation."""
+
+    stamp_s: float
+    target_id: int
+    hand: str = "front_zone_stand"
+    confidence: float = 1.0
+    stable_s: float = 0.0
+    source: str = "front_zone_stand"
+
+
+class EnrollTrigger(Protocol):
+    """Pluggable enrollment source.  Phase 1 ships FrontZoneStandTrigger."""
+
+    def reset(self) -> None:
+        ...
+
+    def observe(self, people: Sequence[PersonObservation], msg_stamp_s: float) -> Optional[EnrollEvent]:
+        ...
+
+
+class FrontZoneStandTrigger:
+    """Phase-1 placeholder: one valid person standing in front for >=1 s.
+
+    It is *not* a hand-raise recognizer and must not be used as evidence that
+    candidate B works.  A second valid person within 0.6 m of the candidate
+    blocks enrollment; more than one valid person in the zone also blocks it.
+    """
+
+    name = "front_zone_stand"
+
+    def __init__(self, config: PersonFollowConfig):
+        self.cfg = config
+        self._track_id: Optional[int] = None
+        self._start_stamp_s: Optional[float] = None
+        self._last_stamp_s: Optional[float] = None
+
+    def reset(self) -> None:
+        self._track_id = None
+        self._start_stamp_s = None
+        self._last_stamp_s = None
+
+    def observe(self, people: Sequence[PersonObservation], msg_stamp_s: float) -> Optional[EnrollEvent]:
+        cfg = self.cfg
+        zone = [p for p in people if cfg.enroll_x_min_m <= p.x_m <= cfg.enroll_x_max_m
+                and abs(p.y_m) <= cfg.enroll_y_abs_max_m]
+        if len(zone) != 1:
+            self.reset()
+            return None
+        cand = zone[0]
+        # Any second valid person within the ambiguity radius blocks enrollment.
+        for other in people:
+            if other.object_id != cand.object_id and math.hypot(other.x_m - cand.x_m, other.y_m - cand.y_m) <= cfg.ambiguity_radius_m:
+                self.reset()
+                return None
+        same = (self._track_id == cand.object_id and self._start_stamp_s is not None
+                and self._last_stamp_s is not None)
+        dt = (msg_stamp_s - self._last_stamp_s) if same else None
+        if not same or dt is None or dt <= 0.0 or dt > cfg.enroll_max_frame_gap_s:
+            self._track_id = cand.object_id
+            self._start_stamp_s = float(msg_stamp_s)
+            self._last_stamp_s = float(msg_stamp_s)
+            return None
+        self._last_stamp_s = float(msg_stamp_s)
+        stable = float(msg_stamp_s) - float(self._start_stamp_s)
+        if stable >= cfg.confirm_duration_s:
+            return EnrollEvent(stamp_s=float(msg_stamp_s), target_id=int(cand.object_id),
+                               hand="front_zone_stand", confidence=1.0, stable_s=stable,
+                               source="front_zone_stand")
+        return None
+
+
+@dataclass(frozen=True)
+class GoalShadow:
+    stamp_s: float
+    x_m: float
+    y_m: float
+    yaw_rad: float
+    target_id: int
+    seq: int
+
+
+def _wrap_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+class PersonFollowCore:
+    """Deterministic phase-1 shadow state machine (no ROS imports)."""
+
+    def __init__(self, config: Optional[PersonFollowConfig] = None,
+                 trigger: Optional[EnrollTrigger] = None):
+        self.cfg = config or PersonFollowConfig()
+        self.cfg.validate()
+        self.trigger = trigger if trigger is not None else FrontZoneStandTrigger(self.cfg)
+        self.active = bool(self.cfg.enabled) and self.cfg.dry_run is True
+
+        self.state = IDLE
+        self.state_reason = "DISABLED" if not self.cfg.enabled else "NOT_ARMED"
+        self.state_seq = 0
+        self.state_since_s: Optional[float] = None
+
+        self.locked_id: Optional[int] = None
+        self.session_id = 0
+        self.locked_since_s: Optional[float] = None
+        self.d_person_m: Optional[float] = None
+        self.frame_age_ms: Optional[float] = None
+        self.odom_dt_ms: Optional[float] = None
+        self.odom_bracket_gap_ms: Optional[float] = None
+        self.map_age_ms: Optional[float] = None
+        self.map_clearance_m: Optional[float] = None
+        self.blocked_backoff_m: Optional[float] = None
+        self.blocked_backoff: Optional[Dict[str, object]] = None
+        self.guard_kind = GUARD_KIND
+
+        self.would_be_goal_count = 0
+        self.would_be_supersede_count = 0
+        self.last_goal: Optional[GoalShadow] = None
+        self.last_goal_stamp_s: Optional[float] = None
+        self._goals: List[GoalShadow] = []
+
+        self.last_command: Optional[str] = None
+        self.last_command_result: Optional[str] = None
+        self.last_command_time_s: Optional[float] = None
+
+        self._odom_history: List[OdomSample] = []
+        self._odom_error: Optional[str] = None
+        self._map_stamp_s: Optional[float] = None
+        self._map_frame_id: Optional[str] = None
+        self._map_points: Optional[Tuple[Tuple[float, float], ...]] = None
+        self._map_invalid_reason: Optional[str] = None
+        self._odom_failure_reason: Optional[str] = None
+        self._pending_eval: Optional[Tuple[PersonObservation, Tuple[PersonObservation, ...], float]] = None
+        self.outcome_counts: Dict[str, int] = {}
+        self.last_outcome: Optional[str] = None
+
+        self._last_track_stamp_s: Optional[float] = None
+        self._last_track_now_s: Optional[float] = None
+        self._last_frame_stamp_s: Optional[float] = None
+        self._last_valid_people: Tuple[PersonObservation, ...] = ()
+        self._missing_since_now_s: Optional[float] = None
+        self._lost_counterfactual_since_now_s: Optional[float] = None
+        self.lost_05s_counterfactual = 0
+
+    # ------------------------------------------------------------------ state
+    def _set_state(self, state: str, reason: str, now_s: float) -> None:
+        if state != self.state or reason != self.state_reason:
+            self.state = state
+            self.state_reason = reason
+            self.state_seq += 1
+            self.state_since_s = float(now_s)
+
+    def _clear_lock(self) -> None:
+        self.locked_id = None
+        self.locked_since_s = None
+        self.last_goal = None
+        self.last_goal_stamp_s = None
+        self.d_person_m = None
+        self._missing_since_now_s = None
+        self.odom_dt_ms = None
+        self.odom_bracket_gap_ms = None
+        self.blocked_backoff_m = None
+        self.blocked_backoff = None
+        self._pending_eval = None
+
+    def _cancel(self, state: str, reason: str, now_s: float) -> None:
+        if state not in CANCEL_STATES:
+            raise ValueError(state)
+        if self.state in CANCEL_STATES:
+            return
+        self._clear_lock()
+        self._set_state(state, reason, now_s)
+        self.trigger.reset()
+
+    def _go_idle(self, reason: str, now_s: float) -> None:
+        self._clear_lock()
+        self._set_state(IDLE, reason, now_s)
+        self.trigger.reset()
+
+    def _arm_or_relock(self, now_s: float, reason: str) -> None:
+        self._clear_lock()
+        self.trigger.reset()
+        self._set_state(ARMED, reason, now_s)
+
+    # --------------------------------------------------------------- commands
+    def on_command(self, raw: object, now_s: float) -> str:
+        """Process an operator command; return ACCEPTED or REJECTED:<reason>."""
+        if isinstance(raw, (bytes, bytearray)):
+            try:
+                raw = raw.decode("ascii")
+            except Exception:
+                raw = ""
+        text = raw.strip() if isinstance(raw, str) else ""
+        self.last_command = text
+        self.last_command_time_s = float(now_s)
+        if not self.active:
+            self.last_command_result = "REJECTED:DISABLED"
+            return self.last_command_result
+        if text not in COMMANDS:
+            self.last_command_result = "REJECTED:UNKNOWN_COMMAND"
+            return self.last_command_result
+        if text == "arm":
+            if self.state in (IDLE, ARMED):
+                if self.state == IDLE:
+                    self._arm_or_relock(now_s, "WAITING_FOR_ENROLLMENT")
+                self.last_command_result = "ACCEPTED"
+            else:
+                self.last_command_result = "REJECTED:USE_RELOCK_OR_DISARM"
+        elif text == "relock":
+            self._arm_or_relock(now_s, "WAITING_FOR_ENROLLMENT")
+            self.last_command_result = "ACCEPTED"
+        elif text == "cancel":
+            if self.state not in CANCEL_STATES:
+                self._cancel(CANCEL_MANUAL, "MANUAL_CANCEL", now_s)
+            self.last_command_result = "ACCEPTED"
+        else:  # disarm
+            if self.state != IDLE:
+                self._go_idle("DISARMED", now_s)
+            self.last_command_result = "ACCEPTED"
+        return self.last_command_result
+
+    # ------------------------------------------------------------ odom & map
+    def on_odom(self, sample: OdomSample, now_s: Optional[float] = None) -> bool:
+        if not isinstance(sample, OdomSample) or not sample.valid():
+            self._odom_error = "INVALID_ODOM"
+            return False
+        if self._odom_history and sample.stamp_s <= self._odom_history[-1].stamp_s:
+            self._odom_error = "OUT_OF_ORDER_ODOM"
+            return False
+        self._odom_error = None
+        self._odom_history.append(sample)
+        newest = self._odom_history[-1].stamp_s
+        cutoff = newest - self.cfg.odom_history_s
+        while self._odom_history and self._odom_history[0].stamp_s < cutoff:
+            self._odom_history.pop(0)
+        if now_s is not None and self.state in LOCKED_STATES and self._pending_eval is not None:
+            # A tracked frame can arrive just before the odom bracket's upper
+            # sample.  Retry the deferred evaluation as soon as it arrives.
+            self.tick(float(now_s))
+        return True
+
+    def _interpolate_odom(self, stamp_s: float) -> Optional[OdomSample]:
+        hist = self._odom_history
+        if not hist or not _finite(stamp_s):
+            self._odom_failure_reason = "NO_ODOM"
+            return None
+        stamps = [s.stamp_s for s in hist]
+        idx = bisect_left(stamps, stamp_s)
+        if idx < len(hist) and abs(hist[idx].stamp_s - stamp_s) <= 1e-9:
+            self.odom_dt_ms = 0.0
+            self.odom_bracket_gap_ms = 0.0
+            self._odom_failure_reason = None
+            return hist[idx]
+        if idx == 0:
+            self._odom_failure_reason = "NO_PAST_BRACKET"
+            return None
+        if idx >= len(hist):
+            self._odom_failure_reason = "NO_FUTURE_BRACKET"
+            return None
+        a = hist[idx - 1]
+        b = hist[idx]
+        nearest = min(stamp_s - a.stamp_s, b.stamp_s - stamp_s)
+        bracket = b.stamp_s - a.stamp_s
+        self.odom_dt_ms = nearest * 1000.0
+        self.odom_bracket_gap_ms = bracket * 1000.0
+        if nearest > self.cfg.odom_max_nearest_dt_s:
+            self._odom_failure_reason = "NEAREST_LIMIT"
+            return None
+        if bracket > self.cfg.odom_max_bracket_gap_s or bracket <= 0.0:
+            self._odom_failure_reason = "BRACKET_LIMIT"
+            return None
+        u = (stamp_s - a.stamp_s) / bracket
+        yaw_a = a.yaw_rad
+        yaw_b = yaw_a + _wrap_angle(b.yaw_rad - yaw_a)
+        yaw = yaw_a + u * (yaw_b - yaw_a)
+        out = OdomSample.from_xy_yaw(stamp_s, a.x_m + u * (b.x_m - a.x_m),
+                                     a.y_m + u * (b.y_m - a.y_m), yaw)
+        self._odom_failure_reason = None
+        return out
+
+    def on_map_cloud(self, stamp_s: float, frame_id: str,
+                     points_xy: Sequence[Tuple[float, float]]) -> bool:
+        """Store the latest map obstacle cloud; invalid data invalidates it.
+
+        A wrong frame / NaN / empty cloud clears the old cloud so it can never
+        be silently reused.  Points are expected in map frame, XY projection.
+        """
+        if not _finite(stamp_s) or float(stamp_s) <= 0.0 or frame_id != "map":
+            self._map_stamp_s = None
+            self._map_frame_id = None
+            self._map_points = None
+            self._map_invalid_reason = "BAD_MAP_METADATA"
+            return False
+        pts: List[Tuple[float, float]] = []
+        for p in points_xy:
+            try:
+                x, y = float(p[0]), float(p[1])
+            except Exception:
+                self._map_points = None
+                self._map_invalid_reason = "BAD_MAP_POINT"
+                return False
+            if not (_finite(x) and _finite(y)):
+                self._map_points = None
+                self._map_invalid_reason = "NONFINITE_MAP_POINT"
+                return False
+            pts.append((x, y))
+        self._map_stamp_s = float(stamp_s)
+        self._map_frame_id = str(frame_id)
+        self._map_points = tuple(pts)
+        self._map_invalid_reason = "EMPTY_MAP" if not pts else None
+        return not self._map_invalid_reason
+
+    def _map_ready(self, now_s: float) -> Optional[str]:
+        if self._map_points is None or self._map_stamp_s is None:
+            return self._map_invalid_reason or "MAP_MISSING"
+        if self._map_invalid_reason:
+            return self._map_invalid_reason
+        age = float(now_s) - self._map_stamp_s
+        self.map_age_ms = age * 1000.0
+        if age < 0.0 or age > self.cfg.map_max_age_s:
+            return "MAP_STALE"
+        return None
+
+    def _clearance(self, x: float, y: float) -> Optional[float]:
+        pts = self._map_points
+        if not pts:
+            return None
+        best = None
+        for px, py in pts:
+            d = math.hypot(px - x, py - y)
+            if best is None or d < best:
+                best = d
+        return best
+
+    # -------------------------------------------------------------- main feed
+    def on_tracks(self, observations: Sequence[PersonObservation], msg_frame_id: str,
+                  msg_stamp_s: float, now_s: float) -> None:
+        if not self.active:
+            return
+        if not _finite(msg_stamp_s) or float(msg_stamp_s) <= 0.0 or msg_frame_id != "base_link":
+            self._handle_frame_problem(now_s, "BAD_TRACK_FRAME")
+            return
+        stamp = float(msg_stamp_s)
+        age = float(now_s) - stamp
+        self.frame_age_ms = age * 1000.0
+        self._last_track_stamp_s = stamp
+        self._last_track_now_s = float(now_s)
+        if age > self.cfg.frame_max_age_s or age < -1e-6:
+            self._handle_frame_problem(now_s, "TRACK_FRAME_AGE")
+            return
+        self._last_frame_stamp_s = stamp
+        people: List[PersonObservation] = []
+        for o in observations:
+            if not isinstance(o, PersonObservation):
+                continue
+            if o.label != "person" or not o.is_valid or o.frame_id != "base_link":
+                continue
+            if not (_finite(o.x_m) and _finite(o.y_m) and _finite(o.score)):
+                continue
+            people.append(o)
+        valid_people = tuple(people)
+
+        if self.state == IDLE or self.state in CANCEL_STATES:
+            return
+
+        if self.state == ARMED:
+            self._last_valid_people = valid_people
+            event = self.trigger.observe(valid_people, stamp)
+            if event is not None:
+                self._apply_enroll_event(event, valid_people, now_s)
+            return
+
+        if self.state in LOCKED_STATES:
+            self._last_valid_people = valid_people
+            target = None
+            for p in valid_people:
+                if p.object_id == self.locked_id:
+                    target = p
+                    break
+            if target is None:
+                self._on_missing(now_s)
+                return
+            # Found the locked target again before confirmation: not lost.
+            self._missing_since_now_s = None
+            self._lost_counterfactual_since_now_s = None
+            self._evaluate_target(target, valid_people, stamp, now_s)
+
+    def _handle_frame_problem(self, now_s: float, reason: str) -> None:
+        if self.state in LOCKED_STATES:
+            self._cancel(CANCEL_STALE, reason, now_s)
+        elif self.state == ARMED:
+            self.trigger.reset()
+            self._set_state(ARMED, "WAITING_FOR_FRESH_FRAME", now_s)
+        # IDLE / CANCEL_* stay latched.
+
+    def _on_missing(self, now_s: float) -> None:
+        if self._missing_since_now_s is None:
+            self._missing_since_now_s = float(now_s)
+        ms = float(now_s) - self._missing_since_now_s
+        if ms >= self.cfg.lost_timeout_s:
+            missing_since = self._missing_since_now_s
+            self._cancel(CANCEL_LOST, "TARGET_MISSING_GE_LOST_TIMEOUT", now_s)
+            # keep a counterfactual clock even though the state is latched
+            if self._lost_counterfactual_since_now_s is None:
+                self._lost_counterfactual_since_now_s = missing_since
+            return
+        self._set_state(HOLD, "LOST_PENDING", now_s)
+
+    def tick(self, now_s: float) -> None:
+        """Timer-driven checks that must work even when callbacks stop."""
+        if not self.active:
+            return
+        now = float(now_s)
+        if not _finite(now):
+            return
+        # 0.5 s counterfactual accounting for a missing episode.
+        if self._lost_counterfactual_since_now_s is not None:
+            if now - self._lost_counterfactual_since_now_s >= self.cfg.counterfactual_lost_timeout_s:
+                self.lost_05s_counterfactual += 1
+                self._lost_counterfactual_since_now_s = None
+
+        if self.state in LOCKED_STATES:
+            if self._last_track_stamp_s is None:
+                return
+            age = now - self._last_track_stamp_s
+            self.frame_age_ms = age * 1000.0
+            if age > self.cfg.frame_max_age_s or age < -1e-6:
+                self._cancel(CANCEL_STALE, "TRACK_FRAME_TIMEOUT", now)
+                return
+            if self._missing_since_now_s is not None and (now - self._missing_since_now_s) >= self.cfg.lost_timeout_s:
+                self._on_missing(now)
+                return
+            if self._pending_eval is not None:
+                target, people, stamp = self._pending_eval
+                self._evaluate_target(target, people, stamp, now)
+                if self.state not in LOCKED_STATES:
+                    return
+            # Periodic map/odom freshness checks while locked; fail closed.
+            map_err = self._map_ready(now)
+            if map_err is not None:
+                self._cancel(CANCEL_STALE, map_err, now)
+                return
+            if not self._odom_history or (now - self._odom_history[-1].stamp_s) > self.cfg.odom_stale_timeout_s:
+                self._cancel(CANCEL_STALE, "ODOM_STALE", now)
+                return
+        elif self.state == ARMED:
+            if self._last_track_stamp_s is not None and (now - self._last_track_stamp_s) > self.cfg.frame_max_age_s:
+                self.trigger.reset()
+                self._set_state(ARMED, "WAITING_FOR_FRESH_FRAME", now)
+
+    # ------------------------------------------------------------ enrollment
+    def submit_enroll_event(self, event: EnrollEvent, now_s: float) -> bool:
+        """Feed an external structured EnrollTrigger event (e.g. future hand plugin)."""
+        if not self.active or self.state != ARMED or event is None:
+            return False
+        if not _finite(event.stamp_s) or float(event.stamp_s) <= 0.0:
+            return False
+        if (float(now_s) - float(event.stamp_s)) > self.cfg.frame_max_age_s or (float(event.stamp_s) - float(now_s)) > 1e-6:
+            return False
+        if not _finite(event.confidence) or event.confidence < 0.0 or event.confidence > 1.0:
+            return False
+        if not _finite(event.stable_s) or float(event.stable_s) < 0.8:
+            return False
+        # Only the most recent fresh observations are accepted.
+        if self._last_track_stamp_s is None or abs(self._last_track_stamp_s - float(event.stamp_s)) > self.cfg.frame_max_age_s:
+            return False
+        target = None
+        for p in self._last_valid_people:
+            if p.object_id == event.target_id:
+                target = p
+                break
+        if target is None:
+            return False
+        self._apply_enroll_event(event, self._last_valid_people, float(now_s))
+        return True
+
+    def _apply_enroll_event(self, event: EnrollEvent, valid_people: Sequence[PersonObservation], now_s: float) -> None:
+        if self.state != ARMED:
+            return
+        target = None
+        for p in valid_people:
+            if p.object_id == event.target_id:
+                target = p
+                break
+        if target is None:
+            return
+        # Do not let an external event bypass the single-person ambiguity check.
+        for other in valid_people:
+            if other.object_id != target.object_id and math.hypot(other.x_m - target.x_m, other.y_m - target.y_m) <= self.cfg.ambiguity_radius_m:
+                return
+        self._clear_lock()
+        self.session_id += 1
+        self.locked_id = int(target.object_id)
+        self.locked_since_s = float(now_s)
+        self.would_be_goal_count = 0
+        self.would_be_supersede_count = 0
+        self._missing_since_now_s = None
+        self._lost_counterfactual_since_now_s = None
+        self._set_state(ENROLLED, "ENROLLED", now_s)
+        self.trigger.reset()
+        self._evaluate_target(target, valid_people, float(self._last_frame_stamp_s if self._last_frame_stamp_s is not None else now_s), now_s)
+
+    # ---------------------------------------------------------- state evaluation
+    def _evaluate_target(self, target: PersonObservation, valid_people: Sequence[PersonObservation],
+                         msg_stamp_s: float, now_s: float) -> None:
+        self._pending_eval = None
+        # 1) ambiguity takes precedence over normal follow/hold
+        for other in valid_people:
+            if other.object_id != target.object_id and math.hypot(other.x_m - target.x_m, other.y_m - target.y_m) <= self.cfg.ambiguity_radius_m:
+                self._record_outcome("CANCEL_AMBIGUOUS")
+                self._cancel(CANCEL_AMBIGUOUS, "SECOND_PERSON_WITHIN_AMBIGUITY_RADIUS", now_s)
+                return
+        d = math.hypot(target.x_m, target.y_m)
+        if not _finite(d):
+            self._record_outcome("CANCEL_STALE_NONFINITE_TARGET")
+            self._cancel(CANCEL_STALE, "NONFINITE_TARGET_DISTANCE", now_s)
+            return
+        self.d_person_m = d
+        if d < self.cfg.too_close_m:
+            self._record_outcome("CANCEL_TOO_CLOSE")
+            self._cancel(CANCEL_TOO_CLOSE, "DISTANCE_BELOW_TOO_CLOSE", now_s)
+            return
+        if d > self.cfg.follow_max_m:
+            self._record_outcome("CANCEL_FAR")
+            self._cancel(CANCEL_FAR, "DISTANCE_ABOVE_FOLLOW_MAX", now_s)
+            return
+        if d <= self.cfg.hold_max_m:
+            self._record_outcome("HOLD_DISTANCE")
+            self._set_state(HOLD, "DISTANCE_HOLD", now_s)
+            return
+
+        odom = self._interpolate_odom(msg_stamp_s)
+        if odom is None:
+            # No usable bracket yet (e.g. the interpolating odom sample is a
+            # few ms late) or one frame's odom gap exceeds limits.  Never
+            # extrapolate and never emit a goal in this state; retry when a
+            # new odom arrives or on the watchdog tick.  If it remains
+            # unresolved until the frame-age/stale budget expires, the
+            # watchdog latches CANCEL_STALE.
+            self._pending_eval = (target, tuple(valid_people), float(msg_stamp_s))
+            self._set_state(HOLD, "WAITING_FOR_ODOM", now_s)
+            return
+        map_err = self._map_ready(now_s)
+        if map_err is not None:
+            self._record_outcome("CANCEL_STALE_MAP")
+            self._cancel(CANCEL_STALE, map_err, now_s)
+            return
+
+        cy = math.cos(odom.yaw_rad)
+        sy = math.sin(odom.yaw_rad)
+        px = odom.x_m + cy * target.x_m - sy * target.y_m
+        py = odom.y_m + sy * target.x_m + cy * target.y_m
+        rx, ry = odom.x_m, odom.y_m
+        d_check = math.hypot(px - rx, py - ry)
+        if abs(d_check - d) > 1e-6:
+            self._record_outcome("CANCEL_STALE_ODOM")
+            self._cancel(CANCEL_STALE, "ODOM_DISTANCE_INCONSISTENT", now_s)
+            return
+
+        # 1.5 m behind the person on the robot->person line.
+        ux = (rx - px) / d
+        uy = (ry - py) / d
+        tx = px + self.cfg.goal_offset_m * ux
+        ty = py + self.cfg.goal_offset_m * uy
+        clear = self._clearance(tx, ty)
+        self.map_clearance_m = clear
+        self.blocked_backoff_m = None
+        self.blocked_backoff = None
+        if clear is None:
+            self._record_outcome("CANCEL_STALE_MAP")
+            self._cancel(CANCEL_STALE, "MAP_EMPTY", now_s)
+            return
+        if clear < self.cfg.min_clearance_m:
+            fbx, fby, s_used, fclear = self._find_fallback(px, py, rx, ry, d)
+            if fbx is None:
+                self._record_outcome("CANCEL_BLOCKED")
+                self._cancel(CANCEL_BLOCKED, "NO_FREE_TARGET_ALONG_LINE", now_s)
+                return
+            tx, ty = fbx, fby
+            self.map_clearance_m = fclear
+            self.blocked_backoff_m = float(d - s_used)
+            self.blocked_backoff = {
+                "original_x": float(px + self.cfg.goal_offset_m * ux),
+                "original_y": float(py + self.cfg.goal_offset_m * uy),
+                "original_clearance_m": float(clear),
+                "fallback_x": float(tx), "fallback_y": float(ty),
+                "fallback_clearance_m": float(fclear),
+                "distance_from_person_m": float(s_used),
+                "distance_from_robot_m": float(d - s_used),
+                "guard_kind": GUARD_KIND,
+            }
+
+        yaw = math.atan2(py - ty, px - tx)
+        self._set_state(FOLLOWING, "FOLLOWING", now_s)
+        self._record_outcome("FOLLOWING")
+        last = self.last_goal
+        if last is None:
+            issue = True
+        else:
+            disp = math.hypot(tx - last.x_m, ty - last.y_m)
+            dt = float(msg_stamp_s) - float(self.last_goal_stamp_s if self.last_goal_stamp_s is not None else msg_stamp_s)
+            issue = (disp >= self.cfg.goal_min_displacement_m and dt >= self.cfg.goal_min_interval_s)
+        if issue:
+            shadow = GoalShadow(stamp_s=float(msg_stamp_s), x_m=float(tx), y_m=float(ty),
+                                yaw_rad=float(yaw), target_id=int(target.object_id),
+                                seq=self.would_be_goal_count + 1)
+            self._goals.append(shadow)
+            self.last_goal = shadow
+            self.last_goal_stamp_s = float(msg_stamp_s)
+            self.would_be_goal_count += 1
+            if self.would_be_goal_count > 1:
+                self.would_be_supersede_count += 1
+
+    def _find_fallback(self, px: float, py: float, rx: float, ry: float, d: float):
+        """Search along person->robot for the first point with positive proxy clearance.
+
+        Allowed s (distance from person) is [goal_offset, d - robot_margin];
+        every candidate must also be >= fallback_min_person_distance_m which
+        is already satisfied by the 1.5 m start.  Returns (x,y,s,clearance) or
+        (None,None,None,None).
+        """
+        s_max = d - self.cfg.fallback_robot_margin_m
+        s = max(self.cfg.goal_offset_m, self.cfg.fallback_min_person_distance_m)
+        if s_max < s:
+            return None, None, None, None
+        ux = (rx - px) / d
+        uy = (ry - py) / d
+        while s <= s_max + 1e-9:
+            x = px + s * ux
+            y = py + s * uy
+            clearance = self._clearance(x, y)
+            if clearance is not None and clearance >= self.cfg.min_clearance_m:
+                return x, y, s, clearance
+            s += self.cfg.fallback_step_m
+        return None, None, None, None
+
+    # ---------------------------------------------------------------- outbox
+    def pop_shadow_goals(self) -> List[GoalShadow]:
+        out = list(self._goals)
+        self._goals.clear()
+        return out
+
+    def _record_outcome(self, outcome: str) -> None:
+        self.last_outcome = outcome
+        self.outcome_counts[outcome] = self.outcome_counts.get(outcome, 0) + 1
+
+    def status_dict(self, now_s: Optional[float] = None) -> Dict[str, object]:
+        if now_s is not None and _finite(now_s):
+            if self._last_track_stamp_s is not None:
+                self.frame_age_ms = (float(now_s) - self._last_track_stamp_s) * 1000.0
+            if self._map_stamp_s is not None:
+                self.map_age_ms = (float(now_s) - self._map_stamp_s) * 1000.0
+        last = self.last_goal
+        return {
+            "enabled": bool(self.cfg.enabled),
+            "dry_run": bool(self.cfg.dry_run),
+            "state": self.state,
+            "state_seq": int(self.state_seq),
+            "state_reason": self.state_reason,
+            "state_since_s": _finite_or_none(self.state_since_s),
+            "locked_id": self.locked_id,
+            "target_id": self.locked_id,
+            "session_id": int(self.session_id),
+            "locked_since_s": _finite_or_none(self.locked_since_s),
+            "d_person": _finite_or_none(self.d_person_m),
+            "d_person_m": _finite_or_none(self.d_person_m),
+            "frame_age_ms": _finite_or_none(self.frame_age_ms),
+            "odom_dt_ms": _finite_or_none(self.odom_dt_ms),
+            "odom_bracket_gap_ms": _finite_or_none(self.odom_bracket_gap_ms),
+            "map_age_ms": _finite_or_none(self.map_age_ms),
+            "map_clearance_m": _finite_or_none(self.map_clearance_m),
+            "odom_error": self._odom_error,
+            "map_invalid_reason": self._map_invalid_reason,
+            "guard_kind": self.guard_kind,
+            "blocked_backoff_m": _finite_or_none(self.blocked_backoff_m),
+            "blocked_backoff": self.blocked_backoff,
+            "would_be_goal_count": int(self.would_be_goal_count),
+            "would_be_supersede_count": int(self.would_be_supersede_count),
+            "would_be_supersede_note": "hypothetical; no planner feedback in shadow",
+            "last_goal_shadow_xy": None if last is None else [float(last.x_m), float(last.y_m)],
+            "last_goal_shadow_yaw": None if last is None else float(last.yaw_rad),
+            "last_goal_source_stamp_s": _finite_or_none(self.last_goal_stamp_s),
+            "lost_05s_counterfactual": int(self.lost_05s_counterfactual),
+            "last_command": self.last_command,
+            "last_command_result": self.last_command_result,
+            "last_command_time_s": _finite_or_none(self.last_command_time_s),
+            "trigger_name": str(getattr(self.trigger, "name", type(self.trigger).__name__)),
+            "trigger_is_placeholder": isinstance(self.trigger, FrontZoneStandTrigger),
+        }
+
+
+# --------------------------------------------------------------------------
+# ROS1 thin wrapper (only run when this file is executed as a ROS node)
+# --------------------------------------------------------------------------
+
+def _get_float_param(name: str, default: float) -> float:
+    import rospy
+    return float(rospy.get_param(name, default))
+
+
+def _load_node_config() -> Optional[PersonFollowConfig]:
+    import rospy
+    raw_enabled = rospy.get_param("~enabled", False)
+    raw_dry_run = rospy.get_param("~dry_run", True)
+    if raw_dry_run is not True:
+        rospy.logfatal("person_follow_goal_node: phase-1 requires ~dry_run to be strictly True; refusing to start.")
+        return None
+    if raw_enabled is not True and raw_enabled is not False:
+        rospy.logfatal("person_follow_goal_node: ~enabled must be a bool; refusing to start.")
+        return None
+    cfg = PersonFollowConfig(
+        enabled=(raw_enabled is True),
+        dry_run=True,
+        enroll_x_min_m=_get_float_param("~enroll_x_min_m", 1.2),
+        enroll_x_max_m=_get_float_param("~enroll_x_max_m", 2.2),
+        enroll_y_abs_max_m=_get_float_param("~enroll_y_abs_max_m", 0.5),
+        confirm_duration_s=_get_float_param("~confirm_duration_s", 1.0),
+        enroll_max_frame_gap_s=_get_float_param("~enroll_max_frame_gap_s", 0.25),
+        frame_max_age_s=_get_float_param("~frame_max_age_s", 0.25),
+        lost_timeout_s=_get_float_param("~lost_timeout_s", 0.3),
+        counterfactual_lost_timeout_s=_get_float_param("~counterfactual_lost_timeout_s", 0.5),
+        ambiguity_radius_m=_get_float_param("~ambiguity_radius_m", 0.6),
+        too_close_m=_get_float_param("~too_close_m", 1.1),
+        hold_max_m=_get_float_param("~hold_max_m", 1.6),
+        follow_max_m=_get_float_param("~follow_max_m", 3.5),
+        goal_offset_m=_get_float_param("~goal_offset_m", 1.5),
+        goal_min_displacement_m=_get_float_param("~goal_min_displacement_m", 1.0),
+        goal_min_interval_s=_get_float_param("~goal_min_interval_s", 1.0),
+        odom_history_s=_get_float_param("~odom_history_s", 2.0),
+        odom_max_nearest_dt_s=_get_float_param("~odom_max_nearest_dt_s", 0.05),
+        odom_max_bracket_gap_s=_get_float_param("~odom_max_bracket_gap_s", 0.20),
+        odom_stale_timeout_s=_get_float_param("~odom_stale_timeout_s", 0.25),
+        map_max_age_s=_get_float_param("~map_max_age_s", 0.25),
+        min_clearance_m=_get_float_param("~min_clearance_m", 0.25),
+        fallback_robot_margin_m=_get_float_param("~fallback_robot_margin_m", 0.45),
+        fallback_min_person_distance_m=_get_float_param("~fallback_min_person_distance_m", 1.1),
+        fallback_step_m=_get_float_param("~fallback_step_m", 0.04),
+        status_period_s=_get_float_param("~status_period_s", 0.2),
+    )
+    cfg.validate()
+    return cfg
+
+
+def _ros_obs_to_person(obj: object, msg_frame_id: str) -> PersonObservation:
+    header = getattr(obj, "header", None)
+    frame = str(getattr(header, "frame_id", "") or msg_frame_id)
+    pos = getattr(getattr(obj, "pose", None), "position", None)
+    return PersonObservation(
+        object_id=int(getattr(obj, "id", 0)),
+        label=str(getattr(obj, "label", "")),
+        is_valid=bool(getattr(obj, "is_valid", False)),
+        frame_id=frame,
+        x_m=float(getattr(pos, "x", float("nan"))),
+        y_m=float(getattr(pos, "y", float("nan"))),
+        score=float(getattr(obj, "score", 0.0)),
+    )
+
+
+def _ros_stamp_s(header: object) -> float:
+    return float(header.stamp.to_sec())
+
+
+def _pointcloud_xy(msg: object) -> List[Tuple[float, float]]:
+    import struct
+    fields = list(getattr(msg, "fields", []))
+    offsets = {str(f.name): int(f.offset) for f in fields}
+    if "x" not in offsets or "y" not in offsets:
+        return []
+    step = int(msg.point_step)
+    data = bytes(msg.data)
+    count = int(msg.width) * int(msg.height)
+    xo, yo = offsets["x"], offsets["y"]
+    if step <= 0 or count <= 0 or len(data) < count * step:
+        return []
+    pts: List[Tuple[float, float]] = []
+    for i in range(count):
+        base = i * step
+        if xo + 4 > step or yo + 4 > step:
+            return []
+        x = struct.unpack_from("<f", data, base + xo)[0]
+        y = struct.unpack_from("<f", data, base + yo)[0]
+        pts.append((float(x), float(y)))
+    return pts
+
+
+def main() -> None:
+    import rospy
+    from g1_perception_msgs.msg import TrackedObject3DArray
+    from geometry_msgs.msg import PoseStamped
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import PointCloud2
+    from std_msgs.msg import String
+
+    rospy.init_node("person_follow_goal_node", anonymous=False)
+    cfg = _load_node_config()
+    if cfg is None:
+        return
+    if not cfg.enabled:
+        rospy.loginfo("person_follow_goal_node disabled by default (~enabled:=false); no subscriptions/publishers created.")
+        rospy.spin()
+        return
+
+    try:
+        goal_topic = validate_shadow_topic(str(rospy.get_param("~goal_shadow_topic", DEFAULT_GOAL_SHADOW_TOPIC)))
+        status_topic = validate_shadow_topic(str(rospy.get_param("~status_topic", DEFAULT_STATUS_TOPIC)))
+        command_topic = validate_shadow_topic(str(rospy.get_param("~command_topic", DEFAULT_COMMAND_TOPIC)))
+    except ValueError as exc:
+        rospy.logfatal("person_follow_goal_node: unsafe topic parameter rejected: %s", exc)
+        return
+
+    core = PersonFollowCore(cfg, FrontZoneStandTrigger(cfg))
+    goal_pub = rospy.Publisher(goal_topic, PoseStamped, queue_size=10)
+    status_pub = rospy.Publisher(status_topic, String, queue_size=10)
+    last_status_now = [0.0]
+
+    def publish_status(now_s: float, force: bool = False) -> None:
+        if not force and (now_s - last_status_now[0]) < cfg.status_period_s:
+            return
+        last_status_now[0] = float(now_s)
+        try:
+            status_pub.publish(String(data=json.dumps(core.status_dict(now_s), sort_keys=True,
+                                                      separators=(",", ":"), ensure_ascii=False)))
+        except Exception as exc:  # pragma: no cover - defensive ROS boundary
+            rospy.logerr("person_follow_goal_node: status publish failed: %s", exc)
+
+    def drain_goals() -> None:
+        for g in core.pop_shadow_goals():
+            msg = PoseStamped()
+            msg.header.stamp = rospy.Time.from_sec(float(g.stamp_s))
+            msg.header.frame_id = "map"
+            msg.pose.position.x = float(g.x_m)
+            msg.pose.position.y = float(g.y_m)
+            msg.pose.position.z = 0.0
+            msg.pose.orientation.x = 0.0
+            msg.pose.orientation.y = 0.0
+            msg.pose.orientation.z = math.sin(float(g.yaw_rad) / 2.0)
+            msg.pose.orientation.w = math.cos(float(g.yaw_rad) / 2.0)
+            goal_pub.publish(msg)
+
+    def on_tracks(msg: TrackedObject3DArray) -> None:
+        now = rospy.Time.now().to_sec()
+        header = msg.header
+        people = [_ros_obs_to_person(o, str(header.frame_id)) for o in msg.objects]
+        core.on_tracks(people, str(header.frame_id), _ros_stamp_s(header), now)
+        drain_goals()
+        publish_status(now)
+
+    def on_odom(msg: Odometry) -> None:
+        now = rospy.Time.now().to_sec()
+        q = msg.pose.pose.orientation
+        p = msg.pose.pose.position
+        sample = OdomSample(stamp_s=_ros_stamp_s(msg.header), x_m=float(p.x), y_m=float(p.y),
+                            qx=float(q.x), qy=float(q.y), qz=float(q.z), qw=float(q.w),
+                            frame_id=str(msg.header.frame_id), child_frame_id=str(msg.child_frame_id))
+        core.on_odom(sample, now)
+        # A deferred odom-bracket evaluation may emit a shadow goal or a cancel.
+        drain_goals()
+        publish_status(now)
+
+    def on_map(msg: PointCloud2) -> None:
+        try:
+            pts = _pointcloud_xy(msg)
+        except Exception as exc:  # pragma: no cover - defensive ROS boundary
+            rospy.logwarn("person_follow_goal_node: map cloud parse failed: %s", exc)
+            core.on_map_cloud(0.0, "", [])
+            return
+        core.on_map_cloud(_ros_stamp_s(msg.header), str(msg.header.frame_id), pts)
+
+    def on_command(msg: String) -> None:
+        now = rospy.Time.now().to_sec()
+        result = core.on_command(str(msg.data), now)
+        if not result.startswith("ACCEPTED"):
+            rospy.logwarn("person_follow_goal_node: command rejected: %s", result)
+        drain_goals()
+        publish_status(now, force=True)
+
+    def on_timer(_event: object) -> None:
+        now = rospy.Time.now().to_sec()
+        core.tick(now)
+        drain_goals()
+        publish_status(now)
+
+    rospy.Subscriber("/perception/tracked_objects_3d", TrackedObject3DArray, on_tracks, queue_size=10)
+    rospy.Subscriber("/odom", Odometry, on_odom, queue_size=50)
+    rospy.Subscriber("/map_pointcloud", PointCloud2, on_map, queue_size=10)
+    rospy.Subscriber(command_topic, String, on_command, queue_size=5)
+    timer = rospy.Timer(rospy.Duration(0.05), on_timer)
+    try:
+        rospy.spin()
+    finally:
+        try:
+            timer.shutdown()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
