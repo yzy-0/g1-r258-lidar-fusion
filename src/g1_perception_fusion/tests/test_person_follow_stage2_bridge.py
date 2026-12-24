@@ -27,6 +27,12 @@ SPEED_PARAMS = {
     "manager_max_vel": 0.30, "optimization_max_vel": 0.30,
 }
 SPEED_TOKEN = dict(SPEED_PARAMS, scan_pid=111, controller_pid=222, boot_id="boot-test")
+ELEVATED_SPEED_PARAMS = {
+    "max_vx": 0.70, "max_vy": 0.35,
+    "manager_max_vel": 0.70, "optimization_max_vel": 0.70,
+}
+ELEVATED_SPEED_TOKEN = dict(ELEVATED_SPEED_PARAMS, scan_pid=111,
+                            controller_pid=222, boot_id="boot-test")
 
 
 def pstatus(seq=1, state="FOLLOWING", reason="FOLLOWING", enabled=True,
@@ -61,9 +67,11 @@ def shadow(now, x=1.0, y=0.5, yaw=0.0, stamp_ns=None, frame="map", qscale=1.0):
                          qz=qz, qw=qw)
 
 
-def make_core(now=T0, **kwargs):
+def make_core(now=T0, cfg=None, **kwargs):
+    if cfg is None:
+        cfg = pf.Stage2BridgeConfig()
     kwargs.setdefault("speed_params", SPEED_PARAMS)
-    core = pf.Stage2BridgeCore(pf.Stage2BridgeConfig(), **kwargs)
+    core = pf.Stage2BridgeCore(cfg, **kwargs)
     core.set_transport_ready(True, True)
     core.on_person_status(now, json.dumps(pstatus(1)))
     core.on_controller_status(now, json.dumps(ctrl_status()))
@@ -222,6 +230,156 @@ class StartupAndGuardTests(unittest.TestCase):
             self.assertIsNone(pf.read_speed_session_file(str(p)))
             p.write_text("[]", encoding="utf-8")
             self.assertIsNone(pf.read_speed_session_file(str(p)))
+
+
+class ElevatedSpeedLimitTests(unittest.TestCase):
+    def test_safe_defaults_unchanged_and_elevated_caps_need_explicit_flag(self):
+        cfg = pf.Stage2BridgeConfig()
+        self.assertFalse(cfg.allow_elevated_speed_limit)
+        self.assertEqual(cfg.speed_limit_mps, 0.30)
+        self.assertEqual(cfg.max_vy_limit_mps, 0.30)
+        self.assertEqual(cfg.overspeed_mps, 0.35)
+        cfg.validate()
+        # Default guard still rejects the field 0.70/0.35 configuration.
+        res = pf.evaluate_speed_guard(ELEVATED_SPEED_PARAMS, ELEVATED_SPEED_TOKEN,
+                                      111, 222, "boot-test")
+        self.assertFalse(res.ok)
+        self.assertIn("SPEED_PARAM_OVER_LIMIT", res.reason)
+        # Passing the raised limits without the explicit flag is rejected too.
+        res = pf.evaluate_speed_guard(
+            ELEVATED_SPEED_PARAMS, ELEVATED_SPEED_TOKEN, 111, 222, "boot-test",
+            max_speed_mps=0.70, max_vy_limit_mps=0.35)
+        self.assertFalse(res.ok)
+        # Non-bool flag is not silently treated as true.
+        self.assertFalse(pf.evaluate_speed_guard(
+            ELEVATED_SPEED_PARAMS, ELEVATED_SPEED_TOKEN, 111, 222, "boot-test",
+            max_speed_mps=0.70, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit="true").ok)
+        # Config gates: a raised value without the flag never validates.
+        with self.assertRaises(ValueError):
+            pf.Stage2BridgeConfig(speed_limit_mps=0.70).validate()
+        with self.assertRaises(ValueError):
+            pf.Stage2BridgeConfig(max_vy_limit_mps=0.35,
+                                  overspeed_mps=0.35).validate()
+        with self.assertRaises(ValueError):
+            pf.Stage2BridgeConfig(overspeed_mps=0.75).validate()
+        # Explicit flag allows exactly the field-approved set.
+        cfg = pf.Stage2BridgeConfig(
+            speed_limit_mps=0.70, max_vy_limit_mps=0.35, overspeed_mps=0.75,
+            allow_elevated_speed_limit=True)
+        cfg.validate()
+        # Hard caps: over any of 0.70 / 0.35 / 0.75 is rejected.
+        for bad in (
+            dict(speed_limit_mps=0.7001, max_vy_limit_mps=0.35, overspeed_mps=0.75),
+            dict(speed_limit_mps=0.70, max_vy_limit_mps=0.3501, overspeed_mps=0.75),
+            dict(speed_limit_mps=0.70, max_vy_limit_mps=0.35, overspeed_mps=0.7501),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    pf.Stage2BridgeConfig(allow_elevated_speed_limit=True, **bad).validate()
+
+    def test_elevated_guard_accepts_field_limits_and_still_checks_everything(self):
+        res = pf.evaluate_speed_guard(
+            ELEVATED_SPEED_PARAMS, ELEVATED_SPEED_TOKEN, 111, 222, "boot-test",
+            max_speed_mps=0.70, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit=True)
+        self.assertTrue(res.ok, res.reason)
+        # The same params without explicit allow are rejected by cap enforcement.
+        res = pf.evaluate_speed_guard(
+            ELEVATED_SPEED_PARAMS, ELEVATED_SPEED_TOKEN, 111, 222, "boot-test",
+            max_speed_mps=0.70, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit=False)
+        self.assertFalse(res.ok)
+        # Over the elevated caps is still rejected even with the flag.
+        for key in ("max_vx", "manager_max_vel", "optimization_max_vel"):
+            params = dict(ELEVATED_SPEED_PARAMS, **{key: 0.7005})
+            token = dict(ELEVATED_SPEED_TOKEN, **params)
+            res = pf.evaluate_speed_guard(
+                params, token, 111, 222, "boot-test", max_speed_mps=0.70,
+                max_vy_limit_mps=0.35, allow_elevated_speed_limit=True)
+            self.assertFalse(res.ok, key)
+            self.assertIn("SPEED_PARAM_OVER_LIMIT:" + key, res.reason)
+        params = dict(ELEVATED_SPEED_PARAMS, max_vy=0.3505)
+        res = pf.evaluate_speed_guard(
+            params, dict(ELEVATED_SPEED_TOKEN, **params), 111, 222, "boot-test",
+            max_speed_mps=0.70, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit=True)
+        self.assertFalse(res.ok)
+        self.assertIn("max_vy", res.reason)
+        # Limits above the hard caps can never be passed in as an override.
+        res = pf.evaluate_speed_guard(
+            ELEVATED_SPEED_PARAMS, ELEVATED_SPEED_TOKEN, 111, 222, "boot-test",
+            max_speed_mps=0.7001, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit=True)
+        self.assertFalse(res.ok)
+        self.assertIn("OVERRIDE_OUT_OF_RANGE", res.reason)
+        # Token/PID/boot/lease interlocks remain active at the raised limits.
+        res = pf.evaluate_speed_guard(
+            ELEVATED_SPEED_PARAMS, dict(ELEVATED_SPEED_TOKEN, max_vx=0.69),
+            111, 222, "boot-test", max_speed_mps=0.70, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit=True)
+        self.assertFalse(res.ok)
+        self.assertIn("SESSION_TOKEN_SPEED_MISMATCH", res.reason)
+        res = pf.evaluate_speed_guard(
+            ELEVATED_SPEED_PARAMS, ELEVATED_SPEED_TOKEN, 111, 222, "boot-test",
+            max_speed_mps=0.70, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit=True, lease_held=False)
+        self.assertFalse(res.ok)
+
+    def test_elevated_runtime_overspeed_and_param_drift(self):
+        cfg = pf.Stage2BridgeConfig(
+            speed_limit_mps=0.70, max_vy_limit_mps=0.35, overspeed_mps=0.75,
+            allow_elevated_speed_limit=True)
+        core = make_core(T0, cfg=cfg, speed_params=ELEVATED_SPEED_PARAMS)
+        ok, goal = issue_goal(core, T0)
+        self.assertTrue(ok, core.last_reject_reason)
+        ack_goal(core, T0, goal.issue_stamp_ns)
+        # 0.74 m/s is below the field permitted overspeed threshold 0.75.
+        core.on_cmd_vel(T0 + 10, 0.74, 0.0)
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+        self.assertEqual(core.pop_outbound_stops(), [])
+        core.on_cmd_vel(T0 + 20, 0.76, 0.0)
+        self.assertEqual(core.state, pf.FAULT_OVERSPEED)
+        self.assertEqual(len(core.pop_outbound_stops()), 1)
+        s = core.status_dict(T0 + 20)
+        self.assertTrue(s["allow_elevated_speed_limit"])
+        self.assertEqual(s["speed_limit_mps"], 0.70)
+        self.assertEqual(s["max_vy_limit_mps"], 0.35)
+        self.assertEqual(s["overspeed_mps"], 0.75)
+        # A runtime speed parameter drift to 0.71 is rejected at the raised cap
+        # and the core latches FAULT_SPEED_CAP_MISMATCH + stop.
+        bad = dict(ELEVATED_SPEED_PARAMS, max_vx=0.71)
+        res = pf.evaluate_speed_guard(
+            bad, dict(ELEVATED_SPEED_TOKEN, **bad), 111, 222, "boot-test",
+            max_speed_mps=0.70, max_vy_limit_mps=0.35,
+            allow_elevated_speed_limit=True)
+        self.assertFalse(res.ok)
+        self.assertIn("SPEED_PARAM_OVER_LIMIT:max_vx", res.reason)
+        core2 = make_core(T0, cfg=cfg, speed_params=ELEVATED_SPEED_PARAMS)
+        ok, goal = issue_goal(core2, T0)
+        self.assertTrue(ok, core2.last_reject_reason)
+        ack_goal(core2, T0, goal.issue_stamp_ns)
+        core2.apply_speed_guard(T0 + 20, res.ok, res.reason, bad)
+        self.assertEqual(core2.state, pf.FAULT_SPEED_CAP_MISMATCH)
+        self.assertEqual(len(core2.pop_outbound_stops()), 1)
+
+    def test_short_path_margin_uses_actual_070_field_limit(self):
+        cfg = pf.Stage2BridgeConfig(
+            speed_limit_mps=0.70, max_vy_limit_mps=0.35, overspeed_mps=0.75,
+            allow_elevated_speed_limit=True)
+        # pose age 0.25 s -> 0.60 + 0.70*0.25 = 0.775 m: 0.75 m is rejected.
+        t = T0 + 250_000_000
+        core = make_core(T0, cfg=cfg, speed_params=ELEVATED_SPEED_PARAMS)
+        core.on_person_status(t, json.dumps(pstatus(2)))
+        ok = core.on_goal_shadow(t, shadow(t, x=0.75, y=0.0, stamp_ns=t - 20_000_000))
+        self.assertFalse(ok)
+        self.assertEqual(core.last_reject_reason, "SHORT_PATH_TOO_CLOSE")
+        # 0.80 m clears the same speed*age margin.
+        core2 = make_core(T0, cfg=cfg, speed_params=ELEVATED_SPEED_PARAMS)
+        core2.on_person_status(t, json.dumps(pstatus(2)))
+        ok, goal = issue_goal(core2, t, x=0.80, y=0.0, stamp_ns=t - 20_000_000)
+        self.assertTrue(ok, core2.last_reject_reason)
+        self.assertIsNotNone(goal)
 
 
 class OwnershipTests(unittest.TestCase):

@@ -5,12 +5,14 @@ The module deliberately keeps the safety state machine / ownership / timestamps
 pure-Python and testable without ROS.  The ROS1 wrapper at the bottom is the only
 place that imports rospy/rosgraph and creates real navigation publishers.
 
-This is phase 2A.  ``main()`` requires BOTH private switches to be strictly
+Execution still requires separate field approval.  ``main()`` requires BOTH private switches to be strictly
 ``True`` (``~stage2_live_enabled`` and ``~confirm_real_motion``), acquires the
-single-writer lease, validates the low-speed session before creating ANY real
+single-writer lease, validates the speed session before creating ANY real
 control publisher, and requires the stop publisher to be connected before it
 will forward a goal.  Without those conditions there is no real control
-publisher.  Stage 2B (actual robot movement) is NOT authorised by this file.
+publisher.  The default speed gate stays at 0.30 m/s; the explicit
+``~allow_elevated_speed_limit`` field override (TASK-027.1) can only raise the
+configured limits up to 0.70 m/s / 0.35 m/s lateral / 0.75 m/s overspeed.
 """
 
 from __future__ import annotations
@@ -58,6 +60,14 @@ SPEED_PARAM_TOPICS = {
 }
 DEFAULT_LEASE_PATH = "/tmp/g1_nav_goal_owner.lease"
 DEFAULT_SESSION_PATH = "/tmp/g1_person_follow_low_speed_session.json"
+# Defaults are intentionally unchanged for TASK-027.1.  Only an explicit
+# ~allow_elevated_speed_limit:=true may raise these hard caps.
+SAFE_SPEED_LIMIT_MPS = 0.30
+SAFE_MAX_VY_LIMIT_MPS = 0.30
+SAFE_OVERSPEED_MPS = 0.35
+ELEVATED_SPEED_LIMIT_CAP_MPS = 0.70
+ELEVATED_MAX_VY_LIMIT_CAP_MPS = 0.35
+ELEVATED_OVERSPEED_CAP_MPS = 0.75
 
 
 def _finite(value: object) -> bool:
@@ -161,16 +171,34 @@ class GuardResult:
 def evaluate_speed_guard(params: Mapping[str, object], token: object,
                          online_scan_pid: object, online_controller_pid: object,
                          boot_id: object, lease_held: bool = True,
-                         max_speed_mps: float = 0.30) -> GuardResult:
-    """Verify all four low-speed params against the current process token.
+                         max_speed_mps: float = SAFE_SPEED_LIMIT_MPS,
+                         max_vy_limit_mps: float = SAFE_MAX_VY_LIMIT_MPS,
+                         allow_elevated_speed_limit: bool = False) -> GuardResult:
+    """Verify all four speed params against the current process token.
 
-    This is intentionally strict: every value must be present, finite and
-    positive, all four must be <= max_speed_mps, and the token must echo the
-    same values, the *actual online* node processes and the current boot id.
-    A changed rosparam without restarting both processes therefore fails.
+    By default max_speed and lateral limits are the original safe 0.30 m/s.
+    With an explicit ``allow_elevated_speed_limit=True`` the field-approved
+    caps are 0.70 m/s forward/manager/optimization, 0.35 m/s lateral.  This
+    function never grants permission by itself: the ROS node obtains the flag
+    only from the explicit private ``~allow_elevated_speed_limit`` parameter.
+    Every value must still be present, finite, positive, equal to the token,
+    and match the *actual online* node PIDs and boot id; a changed rosparam
+    without a matching session token still fails.
     """
     if lease_held is not True:
         return GuardResult(False, "LEASE_NOT_HELD")
+    if type(allow_elevated_speed_limit) is not bool:
+        return GuardResult(False, "ELEVATED_SPEED_FLAG_NOT_BOOL")
+    speed_cap = (ELEVATED_SPEED_LIMIT_CAP_MPS if allow_elevated_speed_limit
+                 else SAFE_SPEED_LIMIT_MPS)
+    vy_cap = (ELEVATED_MAX_VY_LIMIT_CAP_MPS if allow_elevated_speed_limit
+              else SAFE_MAX_VY_LIMIT_MPS)
+    if (not _finite(max_speed_mps) or float(max_speed_mps) <= 0.0
+            or float(max_speed_mps) > speed_cap + 1e-9):
+        return GuardResult(False, "SPEED_LIMIT_OVERRIDE_OUT_OF_RANGE")
+    if (not _finite(max_vy_limit_mps) or float(max_vy_limit_mps) <= 0.0
+            or float(max_vy_limit_mps) > vy_cap + 1e-9):
+        return GuardResult(False, "MAX_VY_LIMIT_OVERRIDE_OUT_OF_RANGE")
     if not isinstance(params, dict):
         return GuardResult(False, "SPEED_PARAMS_MISSING")
     for key in SPEED_PARAM_KEYS:
@@ -178,7 +206,8 @@ def evaluate_speed_guard(params: Mapping[str, object], token: object,
         if not _finite(value):
             return GuardResult(False, "SPEED_PARAM_MISSING:" + key)
         v = float(value)
-        if v <= 0.0 or v > float(max_speed_mps) + 1e-9:
+        limit = float(max_vy_limit_mps) if key == "max_vy" else float(max_speed_mps)
+        if v <= 0.0 or v > limit + 1e-9:
             return GuardResult(False, "SPEED_PARAM_OVER_LIMIT:" + key)
     if not isinstance(token, dict):
         return GuardResult(False, "SESSION_TOKEN_MISSING")
@@ -316,6 +345,7 @@ class Stage2BridgeConfig:
     stop_retry_interval_ns: int = 50_000_000
     overspeed_mps: float = 0.35
     speed_limit_mps: float = 0.30
+    max_vy_limit_mps: float = SAFE_MAX_VY_LIMIT_MPS
     min_goal_distance_m: float = 0.60
     max_goal_distance_m: float = 5.0
     goal_same_pos_tol_m: float = 0.05
@@ -325,6 +355,7 @@ class Stage2BridgeConfig:
     status_queue_size: int = 10
     stop_queue_size: int = 10
     command_empty_max_age_ns: int = 300_000_000
+    allow_elevated_speed_limit: bool = False
 
     def validate(self) -> None:
         for name in ("status_max_age_ns", "nav_status_max_age_ns", "shadow_max_age_ns",
@@ -333,8 +364,20 @@ class Stage2BridgeConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError("invalid %s" % name)
-        if not (0.0 < self.overspeed_mps and 0.0 < self.speed_limit_mps <= 0.30):
-            raise ValueError("invalid speed limits")
+        if type(self.allow_elevated_speed_limit) is not bool:
+            raise ValueError("invalid allow_elevated_speed_limit")
+        speed_cap = (ELEVATED_SPEED_LIMIT_CAP_MPS if self.allow_elevated_speed_limit
+                     else SAFE_SPEED_LIMIT_MPS)
+        vy_cap = (ELEVATED_MAX_VY_LIMIT_CAP_MPS if self.allow_elevated_speed_limit
+                  else SAFE_MAX_VY_LIMIT_MPS)
+        overspeed_cap = (ELEVATED_OVERSPEED_CAP_MPS if self.allow_elevated_speed_limit
+                         else SAFE_OVERSPEED_MPS)
+        if not (0.0 < self.overspeed_mps <= overspeed_cap + 1e-9):
+            raise ValueError("invalid overspeed_mps")
+        if not (0.0 < self.speed_limit_mps <= speed_cap + 1e-9):
+            raise ValueError("invalid speed_limit_mps")
+        if not (0.0 < self.max_vy_limit_mps <= vy_cap + 1e-9):
+            raise ValueError("invalid max_vy_limit_mps")
         if not (0.0 < self.min_goal_distance_m < self.max_goal_distance_m):
             raise ValueError("invalid distance guards")
         if self.stop_retry_interval_ns > self.stop_cooldown_ns:
@@ -1023,6 +1066,10 @@ class Stage2BridgeCore:
             "speed_guard_ok": bool(self.speed_guard_ok),
             "speed_guard_reason": self.speed_guard_reason,
             "speed_params": dict(self.speed_params),
+            "allow_elevated_speed_limit": bool(self.cfg.allow_elevated_speed_limit),
+            "speed_limit_mps": self.cfg.speed_limit_mps,
+            "max_vy_limit_mps": self.cfg.max_vy_limit_mps,
+            "overspeed_mps": self.cfg.overspeed_mps,
             "active_issue_stamp_ns": active_stamp,
             "active_goal_key": goal_key,
             "pending_issue_stamp_ns": self.pending_issue_stamp_ns,
@@ -1103,14 +1150,19 @@ def _read_speed_params_ros() -> Dict[str, object]:
 
 
 def _probe_speed_guard(lease: LeaseBackend, session_path: str,
-                       max_speed_mps: float) -> Tuple[GuardResult, Dict[str, object]]:
+                       max_speed_mps: float,
+                       max_vy_limit_mps: float = SAFE_MAX_VY_LIMIT_MPS,
+                       allow_elevated_speed_limit: bool = False
+                       ) -> Tuple[GuardResult, Dict[str, object]]:
     params = _read_speed_params_ros()
     token = read_speed_session_file(session_path)
     scan_pid = _ros_node_pid("/scan_planner_node")
     ctrl_pid = _ros_node_pid("/closed_loop_controller")
     boot = _ros_boot_id()
     result = evaluate_speed_guard(params, token, scan_pid, ctrl_pid, boot,
-                                  lease_held=lease.held, max_speed_mps=max_speed_mps)
+                                  lease_held=lease.held, max_speed_mps=max_speed_mps,
+                                  max_vy_limit_mps=max_vy_limit_mps,
+                                  allow_elevated_speed_limit=allow_elevated_speed_limit)
     return result, params
 
 
@@ -1135,21 +1187,37 @@ def main() -> None:
 
     lease_path = str(rospy.get_param("~lease_path", DEFAULT_LEASE_PATH))
     session_path = str(rospy.get_param("~low_speed_session_file", DEFAULT_SESSION_PATH))
-    cfg = Stage2BridgeConfig()
-    cfg.validate()
+    raw_allow_elevated = rospy.get_param("~allow_elevated_speed_limit", False)
+    try:
+        cfg = Stage2BridgeConfig(
+            speed_limit_mps=float(rospy.get_param("~speed_limit_mps", SAFE_SPEED_LIMIT_MPS)),
+            max_vy_limit_mps=float(rospy.get_param("~max_vy_limit_mps", SAFE_MAX_VY_LIMIT_MPS)),
+            overspeed_mps=float(rospy.get_param("~overspeed_mps", SAFE_OVERSPEED_MPS)),
+            allow_elevated_speed_limit=raw_allow_elevated,
+        )
+        cfg.validate()
+    except Exception as exc:
+        rospy.logfatal("person_follow_stage2_bridge: invalid speed limit parameters: %s", exc)
+        return
+    if cfg.allow_elevated_speed_limit is True:
+        rospy.logwarn("person_follow_stage2_bridge: EXPLICIT elevated speed limit allowed "
+                      "(speed_limit_mps=%.3f max_vy_limit_mps=%.3f overspeed_mps=%.3f)",
+                      cfg.speed_limit_mps, cfg.max_vy_limit_mps, cfg.overspeed_mps)
     lease = FcntlFileLease(lease_path)
     try:
         if not lease.acquire():
             rospy.logfatal("person_follow_stage2_bridge: single-writer lease unavailable; refusing to start.")
             return
-        speed_res, speed_params = _probe_speed_guard(lease, session_path, cfg.speed_limit_mps)
+        speed_res, speed_params = _probe_speed_guard(
+            lease, session_path, cfg.speed_limit_mps, cfg.max_vy_limit_mps,
+            cfg.allow_elevated_speed_limit)
         gate = evaluate_start_gate(raw_live, raw_confirm, lease.held, speed_res.ok)
         if not gate.ok:
             rospy.logfatal("person_follow_stage2_bridge: startup safety gate rejected: %s (%s)",
                            gate.reason, speed_res.reason)
             return
 
-        # Only after switches + lease + low-speed session are all verified.
+        # Only after switches + lease + speed session are all verified.
         core = Stage2BridgeCore(cfg, stage2_live_enabled=True, confirm_real_motion=True,
                                 lease_held=lease.held, speed_guard_ok=True,
                                 speed_params=speed_params)
@@ -1261,7 +1329,9 @@ def main() -> None:
                 now = now_ns()
                 if now - last_speed_probe_ns[0] >= 1_000_000_000:
                     last_speed_probe_ns[0] = now
-                    res, params = _probe_speed_guard(lease, session_path, cfg.speed_limit_mps)
+                    res, params = _probe_speed_guard(
+                        lease, session_path, cfg.speed_limit_mps, cfg.max_vy_limit_mps,
+                        cfg.allow_elevated_speed_limit)
                     core.apply_speed_guard(now, res.ok, res.reason, params)
                 goal_conn = goal_pub.get_num_connections() > 0
                 stop_conn = stop_pub.get_num_connections() >= 2
