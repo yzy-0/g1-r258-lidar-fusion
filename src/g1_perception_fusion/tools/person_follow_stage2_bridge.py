@@ -1,0 +1,1307 @@
+#!/usr/bin/env python3
+"""TASK-027 phase-2A stage-2 bridge for the R258 person-follow stack.
+
+The module deliberately keeps the safety state machine / ownership / timestamps
+pure-Python and testable without ROS.  The ROS1 wrapper at the bottom is the only
+place that imports rospy/rosgraph and creates real navigation publishers.
+
+This is phase 2A.  ``main()`` requires BOTH private switches to be strictly
+``True`` (``~stage2_live_enabled`` and ``~confirm_real_motion``), acquires the
+single-writer lease, validates the low-speed session before creating ANY real
+control publisher, and requires the stop publisher to be connected before it
+will forward a goal.  Without those conditions there is no real control
+publisher.  Stage 2B (actual robot movement) is NOT authorised by this file.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    import fcntl as _fcntl
+except Exception:  # Windows unit-test environments have no fcntl
+    _fcntl = None
+
+
+# ---------------------------------------------------------------------------
+# Bridge ownership states (NOT the stage-1 FOLLOWING/HOLD/CANCEL states)
+# ---------------------------------------------------------------------------
+BRIDGE_IDLE = "IDLE"
+BRIDGE_PENDING_ACK = "PENDING_ACK"
+BRIDGE_OWNED_ACTIVE = "OWNED_ACTIVE"
+BRIDGE_STOPPING = "STOPPING"
+BRIDGE_YIELDED = "YIELDED"
+BRIDGE_YIELDED_EXTERNAL_STOP = "YIELDED_EXTERNAL_STOP"
+FAULT_OVERSPEED = "FAULT_OVERSPEED"
+FAULT_SPEED_CAP_MISMATCH = "FAULT_SPEED_CAP_MISMATCH"
+FAULT_STATES = frozenset((FAULT_OVERSPEED, FAULT_SPEED_CAP_MISMATCH))
+LATCHED_STATES = frozenset((BRIDGE_YIELDED, BRIDGE_YIELDED_EXTERNAL_STOP)) | FAULT_STATES
+STOPPING_OR_FAULT = frozenset((BRIDGE_STOPPING,)) | FAULT_STATES
+# Only these HOLD reasons are explicitly allowed to NOT stop.  DISTANCE_HOLD
+# must stop on its rising edge.  Unknown/missing HOLD reasons fail closed.
+NO_STOP_HOLD_REASONS = frozenset(("WAITING_FOR_ODOM", "ODOM_BRACKET_INVALID", "LOST_PENDING"))
+DISTANCE_HOLD_REASON = "DISTANCE_HOLD"
+TERMINAL_GOAL_REASONS = frozenset(("COMPLETED", "STOPPED", "SUPERSEDED"))
+STAGE1_FSM_ACTIVE_STATES = frozenset(("GEN_NEW_TRAJ", "REPLAN_TRAJ", "EXEC_TRAJ",
+                                        "EMERGENCY_STOP", "WAIT_BLOCKED"))
+SPEED_PARAM_KEYS = ("max_vx", "max_vy", "manager_max_vel", "optimization_max_vel")
+SPEED_PARAM_TOPICS = {
+    "max_vx": "/closed_loop_controller/max_vx",
+    "max_vy": "/closed_loop_controller/max_vy",
+    "manager_max_vel": "/scan_planner_node/manager/max_vel",
+    "optimization_max_vel": "/scan_planner_node/optimization/max_vel",
+}
+DEFAULT_LEASE_PATH = "/tmp/g1_nav_goal_owner.lease"
+DEFAULT_SESSION_PATH = "/tmp/g1_person_follow_low_speed_session.json"
+
+
+def _finite(value: object) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _as_int(value: object) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_u64(value: object) -> Optional[int]:
+    """Parse the decimal string/int used in goal/execution statuses.
+
+    Missing/invalid values return None; callers treat that as not-ours/foreign
+    or as a failed precondition.  "0" is a valid integer but is intentionally
+    never an issued bridge stamp (epoch ns is non-zero).
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or not s.isdigit():
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _json_obj(raw: object) -> Optional[dict]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except Exception:
+            return None
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = json.loads(raw)
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def split_stamp_ns(stamp_ns: int) -> Tuple[int, int]:
+    """Exact integer split used when writing a ROS Time (never float seconds)."""
+    return divmod(int(stamp_ns), 1_000_000_000)
+
+
+def compose_stamp_ns(secs: int, nsecs: int) -> int:
+    return int(secs) * 1_000_000_000 + int(nsecs)
+
+
+def _quat_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
+    return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+
+def _angle_diff(a: float, b: float) -> float:
+    return abs(math.atan2(math.sin(a - b), math.cos(a - b)))
+
+
+@dataclass(frozen=True)
+class StartGateResult:
+    ok: bool
+    reason: str
+
+
+def evaluate_start_gate(stage2_live_enabled: object, confirm_real_motion: object,
+                        lease_acquired: bool, speed_guard_ok: bool) -> StartGateResult:
+    """Strict, side-effect-free startup gate used before creating publishers."""
+    if stage2_live_enabled is False and confirm_real_motion is False:
+        return StartGateResult(False, "DISABLED_DEFAULT")
+    if stage2_live_enabled is not True or confirm_real_motion is not True:
+        return StartGateResult(False, "SWITCHES_NOT_STRICT_TRUE")
+    if lease_acquired is not True:
+        return StartGateResult(False, "LEASE_NOT_HELD")
+    if speed_guard_ok is not True:
+        return StartGateResult(False, "SPEED_GUARD_NOT_OK")
+    return StartGateResult(True, "OK")
+
+
+@dataclass(frozen=True)
+class GuardResult:
+    ok: bool
+    reason: str
+
+
+def evaluate_speed_guard(params: Mapping[str, object], token: object,
+                         online_scan_pid: object, online_controller_pid: object,
+                         boot_id: object, lease_held: bool = True,
+                         max_speed_mps: float = 0.30) -> GuardResult:
+    """Verify all four low-speed params against the current process token.
+
+    This is intentionally strict: every value must be present, finite and
+    positive, all four must be <= max_speed_mps, and the token must echo the
+    same values, the *actual online* node processes and the current boot id.
+    A changed rosparam without restarting both processes therefore fails.
+    """
+    if lease_held is not True:
+        return GuardResult(False, "LEASE_NOT_HELD")
+    if not isinstance(params, dict):
+        return GuardResult(False, "SPEED_PARAMS_MISSING")
+    for key in SPEED_PARAM_KEYS:
+        value = params.get(key)
+        if not _finite(value):
+            return GuardResult(False, "SPEED_PARAM_MISSING:" + key)
+        v = float(value)
+        if v <= 0.0 or v > float(max_speed_mps) + 1e-9:
+            return GuardResult(False, "SPEED_PARAM_OVER_LIMIT:" + key)
+    if not isinstance(token, dict):
+        return GuardResult(False, "SESSION_TOKEN_MISSING")
+    for key in SPEED_PARAM_KEYS:
+        tv = token.get(key)
+        if not _finite(tv) or abs(float(tv) - float(params[key])) > 1e-9:
+            return GuardResult(False, "SESSION_TOKEN_SPEED_MISMATCH:" + key)
+    scan_pid = _as_int(online_scan_pid)
+    ctrl_pid = _as_int(online_controller_pid)
+    t_scan = _as_int(token.get("scan_pid"))
+    t_ctrl = _as_int(token.get("controller_pid"))
+    if scan_pid is None or scan_pid <= 0:
+        return GuardResult(False, "ONLINE_SCAN_PID_UNKNOWN")
+    if ctrl_pid is None or ctrl_pid <= 0:
+        return GuardResult(False, "ONLINE_CONTROLLER_PID_UNKNOWN")
+    if t_scan != scan_pid:
+        return GuardResult(False, "SESSION_TOKEN_SCAN_PID_MISMATCH")
+    if t_ctrl != ctrl_pid:
+        return GuardResult(False, "SESSION_TOKEN_CONTROLLER_PID_MISMATCH")
+    if not isinstance(boot_id, str) or not boot_id or token.get("boot_id") != boot_id:
+        return GuardResult(False, "SESSION_TOKEN_BOOT_ID_MISMATCH")
+    if _as_int(token.get("lease_held")) is not None and int(token.get("lease_held")) != int(lease_held):
+        return GuardResult(False, "SESSION_TOKEN_LEASE_MISMATCH")
+    return GuardResult(True, "OK")
+
+
+def read_speed_session_file(path: str) -> Optional[dict]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            value = json.load(fh)
+        return value if isinstance(value, dict) else None
+    except Exception:
+        return None
+
+
+class LeaseBackend:
+    """Minimal lease interface; tests inject a fake, main uses FcntlFileLease."""
+
+    @property
+    def held(self) -> bool:  # pragma: no cover - protocol-like base
+        return False
+
+    def acquire(self) -> bool:  # pragma: no cover
+        return False
+
+    def release(self) -> None:  # pragma: no cover
+        return None
+
+
+class FcntlFileLease(LeaseBackend):
+    """Linux single-writer lease using fcntl.flock (kept open until release).
+
+    The lock file is NEVER unlinked while held; unlinking would let a second
+    process create a new inode and acquire an independent lock.  Opening it
+    does not truncate an existing lock file.  PID/heartbeat metadata are
+    written only after LOCK_EX|LOCK_NB succeeds.
+    """
+
+    def __init__(self, path: str = DEFAULT_LEASE_PATH):
+        self.path = str(path)
+        self._fd: Optional[int] = None
+        self._held = False
+
+    @property
+    def held(self) -> bool:
+        return self._held
+
+    def acquire(self) -> bool:
+        if self._held:
+            return True
+        if _fcntl is None:
+            return False
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return False
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self._fd = fd
+        self._held = True
+        try:
+            payload = json.dumps({
+                "pid": os.getpid(),
+                "boot_id": _read_boot_id(),
+                "started_monotonic_s": time.monotonic(),
+                "heartbeat": "flock_held_no_ttl",
+            }, sort_keys=True).encode("utf-8")
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, payload)
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        except Exception:
+            pass  # metadata is diagnostic; the kernel lock is the authority
+        return True
+
+    def release(self) -> None:
+        fd, self._fd, self._held = self._fd, None, False
+        if fd is None:
+            return
+        try:
+            if _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return ""
+
+
+@dataclass(frozen=True)
+class Stage2BridgeConfig:
+    status_max_age_ns: int = 250_000_000
+    nav_status_max_age_ns: int = 1_000_000_000
+    shadow_max_age_ns: int = 250_000_000
+    pose_max_age_ns: int = 250_000_000
+    pending_ack_timeout_ns: int = 1_000_000_000
+    stop_cooldown_ns: int = 100_000_000
+    stop_retry_interval_ns: int = 50_000_000
+    overspeed_mps: float = 0.35
+    speed_limit_mps: float = 0.30
+    min_goal_distance_m: float = 0.60
+    max_goal_distance_m: float = 5.0
+    goal_same_pos_tol_m: float = 0.05
+    goal_same_yaw_tol_rad: float = 0.05
+    quaternion_norm_tol: float = 1e-3
+    goal_queue_size: int = 10
+    status_queue_size: int = 10
+    stop_queue_size: int = 10
+    command_empty_max_age_ns: int = 300_000_000
+
+    def validate(self) -> None:
+        for name in ("status_max_age_ns", "nav_status_max_age_ns", "shadow_max_age_ns",
+                     "pose_max_age_ns", "pending_ack_timeout_ns", "stop_cooldown_ns",
+                     "stop_retry_interval_ns"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError("invalid %s" % name)
+        if not (0.0 < self.overspeed_mps and 0.0 < self.speed_limit_mps <= 0.30):
+            raise ValueError("invalid speed limits")
+        if not (0.0 < self.min_goal_distance_m < self.max_goal_distance_m):
+            raise ValueError("invalid distance guards")
+        if self.stop_retry_interval_ns > self.stop_cooldown_ns:
+            raise ValueError("stop retry interval exceeds cooldown")
+        if not (0.0 < self.quaternion_norm_tol < 0.1):
+            raise ValueError("invalid quaternion tolerance")
+
+
+@dataclass(frozen=True)
+class ShadowGoal:
+    stamp_ns: int
+    frame_id: str
+    x_m: float
+    y_m: float
+    qx: float
+    qy: float
+    qz: float
+    qw: float
+
+
+@dataclass(frozen=True)
+class OutboundGoal:
+    issue_stamp_ns: int
+    x_m: float
+    y_m: float
+    qx: float
+    qy: float
+    qz: float
+    qw: float
+    source_shadow_stamp_ns: int = 0
+    source_target_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class OutboundStop:
+    stamp_ns: int
+    reason: str = ""
+
+
+class Stage2BridgeCore:
+    """Ownership / arbitration / stop contract state machine (no ROS imports)."""
+
+    def __init__(self, config: Optional[Stage2BridgeConfig] = None, *,
+                 stage2_live_enabled: bool = True,
+                 confirm_real_motion: bool = True,
+                 lease_held: bool = True,
+                 speed_guard_ok: bool = True,
+                 speed_params: Optional[Mapping[str, object]] = None):
+        self.cfg = config or Stage2BridgeConfig()
+        self.cfg.validate()
+        self.stage2_live_enabled = stage2_live_enabled is True
+        self.confirm_real_motion = confirm_real_motion is True
+        self.lease_held = lease_held is True
+        self.speed_guard_ok = speed_guard_ok is True
+        self.speed_guard_reason = "OK" if self.speed_guard_ok else "NOT_VALIDATED"
+        self.speed_params: Dict[str, float] = {}
+        if speed_params is not None:
+            self._store_speed_params(speed_params)
+        self.transport_ready = False
+
+        self.state = BRIDGE_IDLE
+        self.state_reason = "STARTING"
+        self.state_since_ns: Optional[int] = None
+        self.foreign_owner_detected = False
+        self.last_reject_reason: Optional[str] = None
+        self.rejected_shadow_count = 0
+        self.issued_goal_count = 0
+        self.stop_sent_count = 0
+        self.last_stop_stamp_ns: Optional[int] = None
+        self.last_cmd_vel_mps: Optional[float] = None
+        self.last_cmd_vel_rx_ns: Optional[int] = None
+        self.last_goal_seq: Optional[int] = None
+
+        self.person_status: Optional[dict] = None
+        self.person_status_rx_ns: Optional[int] = None
+        self.execution_status: Optional[dict] = None
+        self.execution_status_rx_ns: Optional[int] = None
+        self.controller_status: Optional[dict] = None
+        self.controller_status_rx_ns: Optional[int] = None
+
+        self.pending_issue_stamp_ns: Optional[int] = None
+        self.pending_since_ns: Optional[int] = None
+        self.active_issue_stamp_ns: Optional[int] = None
+        self.active_goal_key: Optional[str] = None
+        self.previous_active_issue_stamp_ns: Optional[int] = None
+        self.retired_issue_stamps: List[int] = []
+        self.own_stop_stamps: List[int] = []
+
+        self.last_issued_stamp_ns: int = 0
+        self.last_shadow_stamp_ns: Optional[int] = None
+        self.last_issued_target: Optional[Tuple[float, float, float]] = None
+        self.last_stop_cutoff_guard_ns: int = 0
+        self.cooldown_until_ns: int = 0
+        self.stop_acknowledged = False
+        self._stop_retry_epoch_ns: int = 0
+        self._out_goals: List[OutboundGoal] = []
+        self._out_stops: List[OutboundStop] = []
+        self._last_person_state_key: Optional[Tuple[object, ...]] = None
+        self._distance_hold_stop_seq: Optional[int] = None
+        self._shutdown = False
+
+    # ------------------------------------------------------------------ state
+    def _set_state(self, new_state: str, reason: str, now_ns: int) -> None:
+        if new_state != self.state or reason != self.state_reason:
+            self.state = new_state
+            self.state_reason = reason
+            self.state_since_ns = int(now_ns)
+
+    def _reject(self, reason: str) -> None:
+        self.last_reject_reason = reason
+        self.rejected_shadow_count += 1
+
+    def _remember_retired(self, stamp: Optional[int]) -> None:
+        if stamp is None:
+            return
+        try:
+            value = int(stamp)
+        except (TypeError, ValueError):
+            return
+        if value <= 0:
+            return
+        if value not in self.retired_issue_stamps:
+            self.retired_issue_stamps.append(value)
+        while len(self.retired_issue_stamps) > 128:
+            self.retired_issue_stamps.pop(0)
+
+    def _known_own_stamps(self) -> set:
+        known = set(self.retired_issue_stamps)
+        if self.active_issue_stamp_ns is not None:
+            known.add(self.active_issue_stamp_ns)
+        if self.pending_issue_stamp_ns is not None:
+            known.add(self.pending_issue_stamp_ns)
+        if self.previous_active_issue_stamp_ns is not None:
+            known.add(self.previous_active_issue_stamp_ns)
+        return known
+
+    def _has_claim(self) -> bool:
+        return self.pending_issue_stamp_ns is not None or self.active_issue_stamp_ns is not None
+
+    def _retire_claims(self) -> None:
+        for value in (self.pending_issue_stamp_ns, self.active_issue_stamp_ns,
+                      self.previous_active_issue_stamp_ns):
+            self._remember_retired(value)
+        self.pending_issue_stamp_ns = None
+        self.pending_since_ns = None
+        self.active_issue_stamp_ns = None
+        self.active_goal_key = None
+        self.previous_active_issue_stamp_ns = None
+
+    # ------------------------------------------------------------ outbox/IO
+    def pop_outbound_goals(self) -> List[OutboundGoal]:
+        out = list(self._out_goals)
+        self._out_goals.clear()
+        return out
+
+    def pop_outbound_stops(self) -> List[OutboundStop]:
+        out = list(self._out_stops)
+        self._out_stops.clear()
+        return out
+
+    def note_goal_published(self, sequence: Optional[int]) -> None:
+        self.last_goal_seq = _as_int(sequence)
+
+    def set_transport_ready(self, goal_connected: bool, stop_connected: bool) -> None:
+        # The ROS layer decides exactly how the stop subscriber set is
+        # confirmed; the pure core only needs an explicit readiness signal.
+        self.transport_ready = bool(goal_connected) and bool(stop_connected)
+
+    def set_lease_held(self, held: bool) -> None:
+        self.lease_held = held is True
+
+    # ------------------------------------------------------------ time helpers
+    def _person_status_fresh(self, now_ns: int) -> bool:
+        if self.person_status is None or self.person_status_rx_ns is None:
+            return False
+        age = int(now_ns) - self.person_status_rx_ns
+        return 0 <= age <= self.cfg.status_max_age_ns
+
+    def _nav_streams_fresh(self, now_ns: int) -> bool:
+        if self.execution_status is None or self.execution_status_rx_ns is None:
+            return False
+        if self.controller_status is None or self.controller_status_rx_ns is None:
+            return False
+        age_e = int(now_ns) - self.execution_status_rx_ns
+        age_c = int(now_ns) - self.controller_status_rx_ns
+        return (0 <= age_e <= self.cfg.nav_status_max_age_ns
+                and 0 <= age_c <= self.cfg.nav_status_max_age_ns)
+
+    def _valid_following_status(self, now_ns: int) -> bool:
+        if not self._person_status_fresh(now_ns):
+            return False
+        p = self.person_status
+        assert p is not None
+        return (p.get("state") == "FOLLOWING" and p.get("enabled") is True
+                and p.get("dry_run") is True and p.get("locked_id") is not None)
+
+    # ---------------------------------------------------------- shadow goals
+    def _issue_goal(self, now_ns: int, shadow: ShadowGoal, norm: float) -> None:
+        # Preserve an old active issue while the newly issued one is unacked.
+        if self.state == BRIDGE_OWNED_ACTIVE and self.active_issue_stamp_ns is not None:
+            self.previous_active_issue_stamp_ns = self.active_issue_stamp_ns
+        issue_stamp = max(int(now_ns), int(self.last_issued_stamp_ns) + 1,
+                          int(self.last_stop_cutoff_guard_ns))
+        qx, qy, qz, qw = shadow.qx / norm, shadow.qy / norm, shadow.qz / norm, shadow.qw / norm
+        yaw = _quat_yaw(qx, qy, qz, qw)
+        self.last_issued_stamp_ns = issue_stamp
+        self.last_issued_target = (float(shadow.x_m), float(shadow.y_m), float(yaw))
+        self.last_shadow_stamp_ns = int(shadow.stamp_ns)
+        self.pending_issue_stamp_ns = issue_stamp
+        self.pending_since_ns = int(now_ns)
+        self.state = BRIDGE_PENDING_ACK
+        self.state_reason = "GOAL_SENT"
+        self.state_since_ns = int(now_ns)
+        self.issued_goal_count += 1
+        self._out_goals.append(OutboundGoal(
+            issue_stamp_ns=int(issue_stamp), x_m=float(shadow.x_m), y_m=float(shadow.y_m),
+            qx=float(qx), qy=float(qy), qz=float(qz), qw=float(qw),
+            source_shadow_stamp_ns=int(shadow.stamp_ns)))
+
+    def _issue_precondition_reason(self, now_ns: int) -> Optional[str]:
+        if self.state not in (BRIDGE_IDLE, BRIDGE_OWNED_ACTIVE):
+            return "BRIDGE_STATE:" + self.state
+        if int(now_ns) < int(self.cooldown_until_ns):
+            return "STOP_COOLDOWN"
+        if not self.transport_ready:
+            return "TRANSPORT_NOT_READY"
+        if not self.speed_guard_ok:
+            return "SPEED_GUARD_NOT_OK"
+        if not self._valid_following_status(now_ns):
+            return "PERSON_STATUS_NOT_FOLLOWING"
+        if not self._nav_streams_fresh(now_ns):
+            return "NAV_STATUS_STALE"
+        e = self.execution_status
+        assert e is not None
+        nav_active = e.get("navigation_active") is True
+        have_target = e.get("have_target") is True
+        fsm = e.get("fsm_state")
+        source = _parse_u64(e.get("goal_source_stamp_ns"))
+        own = self._known_own_stamps()
+        fsm_active = fsm in STAGE1_FSM_ACTIVE_STATES
+        if self.state == BRIDGE_IDLE:
+            if nav_active or have_target or fsm != "WAIT_TARGET":
+                return "NAV_NOT_IDLE"
+        else:  # OWNED_ACTIVE: only our currently-owned issue is allowed
+            if source is None or source != self.active_issue_stamp_ns:
+                return "NAV_TARGET_NOT_OWNED"
+            if not (nav_active or have_target or fsm_active):
+                return "NAV_NOT_ACTIVE"
+        return None
+
+    def on_goal_shadow(self, now_ns: int, shadow: ShadowGoal) -> bool:
+        now = int(now_ns)
+        if not isinstance(shadow, ShadowGoal):
+            self._reject("BAD_SHADOW_TYPE")
+            return False
+        vals = (shadow.x_m, shadow.y_m, shadow.qx, shadow.qy, shadow.qz, shadow.qw)
+        if not all(_finite(v) for v in vals):
+            self._reject("SHADOW_NONFINITE")
+            return False
+        if not isinstance(shadow.frame_id, str) or shadow.frame_id != "map":
+            self._reject("SHADOW_FRAME_NOT_MAP")
+            return False
+        if isinstance(shadow.stamp_ns, bool) or not isinstance(shadow.stamp_ns, int) or shadow.stamp_ns <= 0:
+            self._reject("SHADOW_STAMP_INVALID")
+            return False
+        norm = math.sqrt(shadow.qx * shadow.qx + shadow.qy * shadow.qy
+                         + shadow.qz * shadow.qz + shadow.qw * shadow.qw)
+        if not _finite(norm) or abs(norm - 1.0) > self.cfg.quaternion_norm_tol:
+            self._reject("SHADOW_QUATERNION_INVALID")
+            return False
+        age = now - int(shadow.stamp_ns)
+        if age < 0 or age > self.cfg.shadow_max_age_ns:
+            self._reject("SHADOW_STALE")
+            return False
+        if self.last_shadow_stamp_ns is not None and shadow.stamp_ns <= self.last_shadow_stamp_ns:
+            self._reject("SHADOW_STAMP_NOT_INCREASING")
+            return False
+        # Consume the stamp now.  A shadow rejected for cooldown, short path or
+        # any other per-frame reason must not be resurrected later just because
+        # the bridge becomes ready again.
+        self.last_shadow_stamp_ns = int(shadow.stamp_ns)
+
+        pre = self._issue_precondition_reason(now)
+        if pre is not None:
+            self._reject(pre)
+            return False
+
+        # --- short-path / far-target guard with a FRESH robot pose only ---
+        e = self.execution_status
+        assert e is not None
+        if e.get("pose_valid") is not True:
+            self._reject("SHORT_PATH_POSE_INVALID")
+            return False
+        pose = e.get("pose")
+        if not isinstance(pose, (list, tuple)) or len(pose) < 2 or not all(_finite(p) for p in pose[:2]):
+            self._reject("SHORT_PATH_POSE_INVALID")
+            return False
+        pose_age_ns = now - int(self.execution_status_rx_ns or 0)
+        if pose_age_ns < 0 or pose_age_ns > self.cfg.pose_max_age_ns:
+            self._reject("SHORT_PATH_POSE_STALE")
+            return False
+        px, py = float(pose[0]), float(pose[1])
+        distance = math.hypot(float(shadow.x_m) - px, float(shadow.y_m) - py)
+        effective_min = self.cfg.min_goal_distance_m + self.cfg.speed_limit_mps * (pose_age_ns / 1e9)
+        if distance < effective_min:
+            self._reject("SHORT_PATH_TOO_CLOSE")
+            return False
+        if distance > self.cfg.max_goal_distance_m:
+            self._reject("GOAL_TOO_FAR")
+            return False
+
+        # --- idempotence relative to the last actually issued target ---
+        if self.last_issued_target is not None:
+            lx, ly, lyaw = self.last_issued_target
+            yaw = _quat_yaw(shadow.qx / norm, shadow.qy / norm, shadow.qz / norm, shadow.qw / norm)
+            if (math.hypot(shadow.x_m - lx, shadow.y_m - ly) < self.cfg.goal_same_pos_tol_m
+                    and _angle_diff(yaw, lyaw) < self.cfg.goal_same_yaw_tol_rad):
+                self._reject("GOAL_IDEMPOTENT_DUPLICATE")
+                return False
+
+        self._issue_goal(now, shadow, norm)
+        return True
+
+    # ---------------------------------------------------------- status inputs
+    def _required_person_status_ok(self, p: Mapping[str, object]) -> bool:
+        if not isinstance(p.get("state"), str) or not isinstance(p.get("state_reason"), str):
+            return False
+        if not isinstance(p.get("enabled"), bool) or not isinstance(p.get("dry_run"), bool):
+            return False
+        if not isinstance(p.get("locked_id"), (int, type(None))):
+            return False
+        if isinstance(p.get("locked_id"), bool):
+            return False
+        seq = p.get("state_seq")
+        if isinstance(seq, bool) or not isinstance(seq, int):
+            return False
+        return True
+
+    def _status_invalid_stop(self, now_ns: int) -> None:
+        if self.state in LATCHED_STATES:
+            return
+        if self._has_claim():
+            self._trigger_stop(now_ns, "PERSON_STATUS_INVALID")
+
+    def on_person_status(self, now_ns: int, raw_status: object) -> None:
+        now = int(now_ns)
+        p = _json_obj(raw_status)
+        if p is None or not self._required_person_status_ok(p):
+            # Invalid/partial status is not a licence to keep an active goal.
+            if self.state not in LATCHED_STATES:
+                self.person_status = None
+                self.person_status_rx_ns = None
+                self._status_invalid_stop(now)
+            return
+        if self.person_status is not None:
+            old_seq = self.person_status.get("state_seq")
+            if isinstance(old_seq, int) and p["state_seq"] < old_seq:
+                return  # older/out-of-order status on the same topic
+        self.person_status = p
+        self.person_status_rx_ns = now
+
+        if self.state in LATCHED_STATES or self.state in STOPPING_OR_FAULT:
+            return
+        if not self._has_claim():
+            return
+
+        st = p["state"]
+        reason = p["state_reason"]
+        seq = p["state_seq"]
+        if st == "FOLLOWING":
+            if not (p["enabled"] is True and p["dry_run"] is True and p["locked_id"] is not None):
+                self._trigger_stop(now, "FOLLOWING_STATUS_INVALID")
+            return
+        if st == "HOLD":
+            if reason in NO_STOP_HOLD_REASONS:
+                return
+            if reason == DISTANCE_HOLD_REASON:
+                # Rising-edge single stop per HOLD episode.  Repeated 5 Hz
+                # status frames with the same state_seq are not new edges.
+                if self._distance_hold_stop_seq != seq:
+                    self._distance_hold_stop_seq = seq
+                    self._trigger_stop(now, "DISTANCE_HOLD")
+                return
+            # Unknown/missing HOLD reason: fail closed, never guess.
+            self._trigger_stop(now, "UNKNOWN_HOLD_REASON:" + str(reason))
+            return
+        # CANCEL_*, and also IDLE/ARMED/ENROLLED/disarm/relock or any unknown
+        # state while we still hold an active/pending goal: stop.
+        self._trigger_stop(now, "PERSON_STATE:" + str(st))
+
+    def on_controller_status(self, now_ns: int, raw_status: object) -> None:
+        c = _json_obj(raw_status)
+        if c is None or not isinstance(c.get("mode"), str):
+            self.controller_status = None
+            self.controller_status_rx_ns = None
+            return
+        self.controller_status = c
+        self.controller_status_rx_ns = int(now_ns)
+
+    def _terminal_reason(self, e: Mapping[str, object]) -> Optional[str]:
+        # The real execution_status uses goal_wait_reason and termination_reason
+        # (fsm_state never contains COMPLETED/STOPPED/SUPERSEDED).
+        for key in ("goal_wait_reason", "termination_reason"):
+            value = e.get(key)
+            if isinstance(value, str) and value in TERMINAL_GOAL_REASONS:
+                return value
+        return None
+
+    def on_execution_status(self, now_ns: int, raw_status: object) -> None:
+        now = int(now_ns)
+        e = _json_obj(raw_status)
+        valid = (e is not None and isinstance(e.get("fsm_state"), str)
+                 and isinstance(e.get("navigation_active"), bool)
+                 and isinstance(e.get("have_target"), bool)
+                 and isinstance(e.get("pose_valid"), bool)
+                 and isinstance(e.get("pose"), (list, tuple)) and len(e["pose"]) >= 2
+                 and all(_finite(v) for v in e["pose"][:2]))
+        if not valid:
+            self.execution_status = None
+            self.execution_status_rx_ns = None
+            if self.state not in LATCHED_STATES and self._has_claim():
+                self._trigger_stop(now, "EXEC_STATUS_INVALID")
+            return
+        self.execution_status = e
+        self.execution_status_rx_ns = now
+        if self.state in LATCHED_STATES:
+            return
+
+        nav_active = e["navigation_active"] is True
+        have_target = e["have_target"] is True
+        fsm = e["fsm_state"]
+        source = _parse_u64(e.get("goal_source_stamp_ns"))
+        terminal = self._terminal_reason(e)
+        known = self._known_own_stamps()
+        active_signal = nav_active or have_target or (fsm in STAGE1_FSM_ACTIVE_STATES)
+        inactive_terminal = (not nav_active and not have_target and terminal in TERMINAL_GOAL_REASONS)
+
+        if self.state == BRIDGE_IDLE:
+            if active_signal:
+                if source is not None and source in known:
+                    # An old own goal is unexpectedly still active after we
+                    # left ownership.  Never let that become a new default
+                    # success path; ask it to stop again (unless stopping is
+                    # already in progress).
+                    self._trigger_stop(now, "STALE_OWN_GOAL_STILL_ACTIVE")
+                else:
+                    self.foreign_owner_detected = True
+                    self._yield(now, "FOREIGN_EXEC_STATUS")
+            return
+
+        if self.state == BRIDGE_PENDING_ACK:
+            if active_signal and source not in known:
+                self.foreign_owner_detected = True
+                self._yield(now, "FOREIGN_EXEC_STATUS")
+            # A late terminal status for the previous active issue must not
+            # clear or confirm the newly pending issue.
+            return
+
+        if self.state == BRIDGE_OWNED_ACTIVE:
+            if active_signal and source not in known:
+                self.foreign_owner_detected = True
+                self._yield(now, "FOREIGN_EXEC_STATUS")
+                return
+            if active_signal and source == self.active_issue_stamp_ns:
+                return
+            if active_signal and source != self.active_issue_stamp_ns:
+                # Another own/retired issue is active while this one is still
+                # believed owned.  Do not claim it; fail closed toward stop.
+                self._trigger_stop(now, "OWNERSHIP_AMBIGUOUS")
+                return
+            if inactive_terminal and source == self.active_issue_stamp_ns:
+                if terminal == "COMPLETED":
+                    self._remember_retired(self.active_issue_stamp_ns)
+                    self.active_issue_stamp_ns = None
+                    self.active_goal_key = None
+                    self.previous_active_issue_stamp_ns = None
+                    self._set_state(BRIDGE_IDLE, "GOAL_COMPLETED", now)
+                elif terminal == "STOPPED":
+                    # Not caused by this bridge's STOPPING state: external stop.
+                    self._yield(now, "EXTERNAL_STOPPED_IN_EXEC_STATUS", external_stop=True)
+                elif terminal == "SUPERSEDED":
+                    self.foreign_owner_detected = True
+                    self._yield(now, "EXTERNAL_SUPERSEDED_IN_EXEC_STATUS")
+            return
+
+        if self.state in STOPPING_OR_FAULT:
+            if active_signal and source not in known:
+                self.foreign_owner_detected = True
+                self._yield(now, "FOREIGN_EXEC_STATUS")
+                return
+            if inactive_terminal:
+                self.stop_acknowledged = True
+            return
+
+    def on_goal_context(self, now_ns: int, raw_context: object) -> None:
+        now = int(now_ns)
+        ctx = _json_obj(raw_context)
+        if ctx is None:
+            return
+        source = _parse_u64(ctx.get("goal_source_stamp_ns"))
+        key = ctx.get("goal_key", ctx.get("key"))
+        if not isinstance(key, str):
+            key = "" if key is None else str(key)
+        if self.state in (BRIDGE_IDLE, BRIDGE_STOPPING, BRIDGE_PENDING_ACK,
+                          BRIDGE_OWNED_ACTIVE) or self.state in FAULT_STATES:
+            if (self.state == BRIDGE_PENDING_ACK and source is not None
+                    and source == self.pending_issue_stamp_ns):
+                # Exact acknowledgement of the one in-flight issue.
+                old = self.active_issue_stamp_ns
+                if old is not None:
+                    self._remember_retired(old)
+                self.active_issue_stamp_ns = int(source)
+                self.active_goal_key = key
+                self.previous_active_issue_stamp_ns = old
+                self.pending_issue_stamp_ns = None
+                self.pending_since_ns = None
+                self._set_state(BRIDGE_OWNED_ACTIVE, "GOAL_CONTEXT_ACK", now)
+                return
+            if source is not None and source in self._known_own_stamps():
+                # Late duplicate/old own context: never foreign, never a new
+                # acknowledgement, never an active-key overwrite.
+                return
+            if self.state in (BRIDGE_YIELDED, BRIDGE_YIELDED_EXTERNAL_STOP):
+                return
+            self.foreign_owner_detected = True
+            self._yield(now, "FOREIGN_GOAL_CONTEXT")
+            return
+        # Already latched YIELDED/YIELDED_EXTERNAL_STOP: record only.
+        if self.state not in (BRIDGE_YIELDED, BRIDGE_YIELDED_EXTERNAL_STOP):
+            if source is None or source not in self._known_own_stamps():
+                self.foreign_owner_detected = True
+                self._yield(now, "FOREIGN_GOAL_CONTEXT")
+
+    # -------------------------------------------------------------- stopping
+    def _enqueue_stop(self, now_ns: int, reason: str, *, start_episode: bool) -> None:
+        stamp = max(int(now_ns), int(self.last_stop_stamp_ns or 0) + 1)
+        if start_episode:
+            self.cooldown_until_ns = max(int(self.cooldown_until_ns),
+                                         int(now_ns) + self.cfg.stop_cooldown_ns)
+            self._stop_retry_epoch_ns = int(now_ns)
+            self.stop_acknowledged = False
+        self.last_stop_stamp_ns = stamp
+        self.last_stop_cutoff_guard_ns = max(self.last_stop_cutoff_guard_ns,
+                                             stamp + self.cfg.stop_cooldown_ns)
+        self.stop_sent_count += 1
+        self.own_stop_stamps.append(stamp)
+        while len(self.own_stop_stamps) > 128:
+            self.own_stop_stamps.pop(0)
+        self._out_stops.append(OutboundStop(stamp_ns=stamp, reason=reason))
+
+    def _trigger_stop(self, now_ns: int, reason: str, new_state: str = BRIDGE_STOPPING) -> None:
+        if self.state in LATCHED_STATES:
+            return
+        already_episode = self.state in STOPPING_OR_FAULT
+        if already_episode and new_state == BRIDGE_STOPPING:
+            return
+        self._retire_claims()
+        self._enqueue_stop(now_ns, reason, start_episode=not already_episode)
+        self._set_state(new_state, reason, now_ns)
+
+    def _latch_fault(self, now_ns: int, state: str, reason: str) -> None:
+        if state not in FAULT_STATES:
+            raise ValueError(state)
+        if self.state in (BRIDGE_YIELDED, BRIDGE_YIELDED_EXTERNAL_STOP):
+            return
+        had_claim = self._has_claim()
+        already_episode = self.state in STOPPING_OR_FAULT
+        if had_claim:
+            self._retire_claims()
+            self._enqueue_stop(now_ns, reason, start_episode=not already_episode)
+        self._set_state(state, reason, now_ns)
+
+    def _yield(self, now_ns: int, reason: str, *, external_stop: bool = False) -> None:
+        # Never send /task/stop for a foreign owner (or an external stop).
+        self._retire_claims()
+        target = BRIDGE_YIELDED_EXTERNAL_STOP if external_stop else BRIDGE_YIELDED
+        self._set_state(target, reason, now_ns)
+
+    def on_external_stop(self, now_ns: int, stop_stamp_ns: Optional[int]) -> None:
+        now = int(now_ns)
+        stamp = _as_int(stop_stamp_ns)
+        if stamp is not None and stamp in self.own_stop_stamps:
+            return  # our own /task/stop echo; not an external override
+        # Any stop not issued by us is latched.  Even when idle this prevents a
+        # later FOLLOWING shadow from auto-resuming after someone pressed stop.
+        self._yield(now, "EXTERNAL_TASK_STOP", external_stop=True)
+
+    def on_cmd_vel(self, now_ns: int, linear_x_mps: float, linear_y_mps: float) -> None:
+        if not (_finite(linear_x_mps) and _finite(linear_y_mps)):
+            return
+        speed = math.hypot(float(linear_x_mps), float(linear_y_mps))
+        self.last_cmd_vel_mps = speed
+        self.last_cmd_vel_rx_ns = int(now_ns)
+        if self.state in (BRIDGE_PENDING_ACK, BRIDGE_OWNED_ACTIVE):
+            if speed > self.cfg.overspeed_mps:
+                self._latch_fault(now_ns, FAULT_OVERSPEED, "CMD_VEL_OVER_0_35_MPS")
+
+    def _store_speed_params(self, params: Mapping[str, object]) -> None:
+        stored: Dict[str, float] = {}
+        for k in SPEED_PARAM_KEYS:
+            v = params.get(k) if isinstance(params, Mapping) else None
+            if _finite(v):
+                stored[k] = float(v)
+        self.speed_params = stored
+
+    def apply_speed_guard(self, now_ns: int, ok: bool, reason: str,
+                          params: Optional[Mapping[str, object]] = None) -> None:
+        self.speed_guard_ok = ok is True
+        self.speed_guard_reason = str(reason)
+        if params is not None:
+            self._store_speed_params(params)
+        if self.speed_guard_ok:
+            return
+        if self.state in (BRIDGE_YIELDED, BRIDGE_YIELDED_EXTERNAL_STOP):
+            return
+        if self.state in STOPPING_OR_FAULT:
+            # A guard failure always becomes its dedicated latched fault.  It
+            # must not re-issue a new stop for every periodic sample.
+            self._set_state(FAULT_SPEED_CAP_MISMATCH, "SPEED_GUARD:" + self.speed_guard_reason, now_ns)
+            return
+        self._latch_fault(now_ns, FAULT_SPEED_CAP_MISMATCH,
+                          "SPEED_GUARD:" + self.speed_guard_reason)
+
+    def _enqueue_stop_retry(self, now_ns: int) -> None:
+        if self.last_stop_stamp_ns is None:
+            return
+        if int(now_ns) - int(self.last_stop_stamp_ns) < self.cfg.stop_retry_interval_ns:
+            return
+        self._enqueue_stop(now_ns, self.state_reason, start_episode=False)
+
+    def tick(self, now_ns: int) -> None:
+        """20 Hz watchdog; safe to call from callback or an independent timer."""
+        now = int(now_ns)
+        if self.state == BRIDGE_STOPPING:
+            if (not self.stop_acknowledged and self.last_stop_stamp_ns is not None
+                    and now - self.last_stop_stamp_ns >= self.cfg.stop_retry_interval_ns
+                    and now < self.cooldown_until_ns):
+                self._enqueue_stop_retry(now)
+            if now >= self.cooldown_until_ns:
+                self._set_state(BRIDGE_IDLE, "STOP_COOLDOWN_DONE", now)
+            return
+        if self.state in FAULT_STATES:
+            if (not self.stop_acknowledged and self.last_stop_stamp_ns is not None
+                    and now - self.last_stop_stamp_ns >= self.cfg.stop_retry_interval_ns):
+                self._enqueue_stop_retry(now)
+            return
+        if self.state in (BRIDGE_PENDING_ACK, BRIDGE_OWNED_ACTIVE):
+            if not self._person_status_fresh(now):
+                self._trigger_stop(now, "STATUS_STALE")
+                return
+            if self.state == BRIDGE_PENDING_ACK and self.pending_since_ns is not None:
+                if now - self.pending_since_ns > self.cfg.pending_ack_timeout_ns:
+                    self._trigger_stop(now, "PENDING_ACK_TIMEOUT")
+                    return
+            if not self._nav_streams_fresh(now):
+                self._trigger_stop(now, "NAV_STATUS_STALE")
+                return
+            # Do not wait for the next callback if the latest person status
+            # already says this is not a valid following state.
+            if not self._valid_following_status(now):
+                p = self.person_status or {}
+                if p.get("state") != "HOLD":
+                    self._trigger_stop(now, "PERSON_STATUS_NOT_FOLLOWING")
+
+    def on_shutdown(self, now_ns: int) -> None:
+        if self._has_claim() and self.state not in LATCHED_STATES:
+            self._trigger_stop(now_ns, "PROCESS_SHUTDOWN")
+
+    # ---------------------------------------------------------------- status
+    def status_dict(self, now_ns: Optional[int] = None) -> Dict[str, object]:
+        now = int(now_ns) if now_ns is not None else None
+        def age_ms(rx: Optional[int]) -> Optional[float]:
+            if now is None or rx is None:
+                return None
+            return (now - rx) / 1e6
+        e = self.execution_status or {}
+        p = self.person_status or {}
+        active_stamp = self.active_issue_stamp_ns if self.active_issue_stamp_ns is not None else self.pending_issue_stamp_ns
+        goal_key = self.active_goal_key
+        return {
+            "bridge_state": self.state,
+            "state_reason": self.state_reason,
+            "stage2_live_enabled": bool(self.stage2_live_enabled),
+            "confirm_real_motion": bool(self.confirm_real_motion),
+            "lease_held": bool(self.lease_held),
+            "speed_guard_ok": bool(self.speed_guard_ok),
+            "speed_guard_reason": self.speed_guard_reason,
+            "speed_params": dict(self.speed_params),
+            "active_issue_stamp_ns": active_stamp,
+            "active_goal_key": goal_key,
+            "pending_issue_stamp_ns": self.pending_issue_stamp_ns,
+            "previous_active_issue_stamp_ns": self.previous_active_issue_stamp_ns,
+            "last_issued_stamp_ns": int(self.last_issued_stamp_ns),
+            "last_shadow_stamp_ns": self.last_shadow_stamp_ns,
+            "cooldown_until_ns": int(self.cooldown_until_ns),
+            "last_stop_stamp_ns": self.last_stop_stamp_ns,
+            "last_stop_cutoff_guard_ns": int(self.last_stop_cutoff_guard_ns),
+            "stop_acknowledged": bool(self.stop_acknowledged),
+            "foreign_owner_detected": bool(self.foreign_owner_detected),
+            "issued_goal_count": int(self.issued_goal_count),
+            "stop_sent_count": int(self.stop_sent_count),
+            "last_cmd_vel_mps": self.last_cmd_vel_mps,
+            "rejected_shadow_count": int(self.rejected_shadow_count),
+            "last_reject_reason": self.last_reject_reason,
+            "transport_ready": bool(self.transport_ready),
+            "last_goal_seq": self.last_goal_seq,
+            "person_state": p.get("state"),
+            "person_state_reason": p.get("state_reason"),
+            "person_locked_id": p.get("locked_id"),
+            "person_state_seq": p.get("state_seq"),
+            "person_status_age_ms": age_ms(self.person_status_rx_ns),
+            "execution_status_age_ms": age_ms(self.execution_status_rx_ns),
+            "controller_status_age_ms": age_ms(self.controller_status_rx_ns),
+            "nav_fsm_state": e.get("fsm_state"),
+            "nav_navigation_active": e.get("navigation_active"),
+            "nav_have_target": e.get("have_target"),
+            "nav_goal_source_stamp_ns": e.get("goal_source_stamp_ns"),
+            "nav_goal_key": e.get("goal_key"),
+            "nav_goal_wait_reason": e.get("goal_wait_reason"),
+            "nav_termination_reason": e.get("termination_reason"),
+        }
+
+
+# ---------------------------------------------------------------------------
+# ROS1 thin wrapper (only imported/executed when this file is run as a node)
+# ---------------------------------------------------------------------------
+
+def _ros_node_pid(node_name: str) -> Optional[int]:
+    """Read a ROS1 node's OS PID via the node XML-RPC getPid API.
+
+    Verified in TASK-027 step 1 against the live G1 stack (rosnode info prints
+    a Pid row from this same node API).  It avoids fragile /proc name scans.
+    """
+    try:
+        import xmlrpc.client
+        from rosgraph import Master
+        uri = Master("/person_follow_stage2_bridge_probe").lookupNode(node_name)
+        if not isinstance(uri, str) or not uri:
+            return None
+        proxy = xmlrpc.client.ServerProxy(uri, allow_none=True)
+        code, _msg, pid = proxy.getPid("/person_follow_stage2_bridge_probe")
+        if code != 1:
+            return None
+        return int(pid) if int(pid) > 0 else None
+    except Exception:
+        return None
+
+
+def _ros_boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return ""
+
+
+def _read_speed_params_ros() -> Dict[str, object]:
+    import rospy
+    out: Dict[str, object] = {}
+    for key, param in SPEED_PARAM_TOPICS.items():
+        try:
+            out[key] = rospy.get_param(param, None)
+        except Exception:
+            out[key] = None
+    return out
+
+
+def _probe_speed_guard(lease: LeaseBackend, session_path: str,
+                       max_speed_mps: float) -> Tuple[GuardResult, Dict[str, object]]:
+    params = _read_speed_params_ros()
+    token = read_speed_session_file(session_path)
+    scan_pid = _ros_node_pid("/scan_planner_node")
+    ctrl_pid = _ros_node_pid("/closed_loop_controller")
+    boot = _ros_boot_id()
+    result = evaluate_speed_guard(params, token, scan_pid, ctrl_pid, boot,
+                                  lease_held=lease.held, max_speed_mps=max_speed_mps)
+    return result, params
+
+
+def main() -> None:
+    import rospy
+    import threading
+    from geometry_msgs.msg import PoseStamped, Twist
+    from std_msgs.msg import String
+
+    rospy.init_node("person_follow_stage2_bridge", anonymous=False)
+
+    raw_live = rospy.get_param("~stage2_live_enabled", False)
+    raw_confirm = rospy.get_param("~confirm_real_motion", False)
+    switch_gate = evaluate_start_gate(raw_live, raw_confirm, lease_acquired=False,
+                                      speed_guard_ok=False)
+    if switch_gate.reason == "DISABLED_DEFAULT":
+        rospy.loginfo("person_follow_stage2_bridge disabled by default; no subscriptions/control publishers created.")
+        return
+    if switch_gate.reason != "DISABLED_DEFAULT" and not (raw_live is True and raw_confirm is True):
+        rospy.logfatal("person_follow_stage2_bridge: BOTH ~stage2_live_enabled and ~confirm_real_motion must be strictly True.")
+        return
+
+    lease_path = str(rospy.get_param("~lease_path", DEFAULT_LEASE_PATH))
+    session_path = str(rospy.get_param("~low_speed_session_file", DEFAULT_SESSION_PATH))
+    cfg = Stage2BridgeConfig()
+    cfg.validate()
+    lease = FcntlFileLease(lease_path)
+    try:
+        if not lease.acquire():
+            rospy.logfatal("person_follow_stage2_bridge: single-writer lease unavailable; refusing to start.")
+            return
+        speed_res, speed_params = _probe_speed_guard(lease, session_path, cfg.speed_limit_mps)
+        gate = evaluate_start_gate(raw_live, raw_confirm, lease.held, speed_res.ok)
+        if not gate.ok:
+            rospy.logfatal("person_follow_stage2_bridge: startup safety gate rejected: %s (%s)",
+                           gate.reason, speed_res.reason)
+            return
+
+        # Only after switches + lease + low-speed session are all verified.
+        core = Stage2BridgeCore(cfg, stage2_live_enabled=True, confirm_real_motion=True,
+                                lease_held=lease.held, speed_guard_ok=True,
+                                speed_params=speed_params)
+        core_lock = threading.RLock()
+        bridge_pub = rospy.Publisher("/person_follow/bridge_status", String, queue_size=10)
+        goal_pub = rospy.Publisher("/move_base_simple/goal", PoseStamped, queue_size=cfg.goal_queue_size)
+        stop_pub = rospy.Publisher("/task/stop", PoseStamped, queue_size=cfg.stop_queue_size)
+        last_status_ns = [0]
+        last_speed_probe_ns = [0]
+
+        def stamp_time(ns: int) -> rospy.Time:
+            secs, nsecs = split_stamp_ns(ns)
+            return rospy.Time(secs=secs, nsecs=nsecs)
+
+        def now_ns() -> int:
+            return int(rospy.Time.now().to_nsec())
+
+        def publish_bridge_status(now: int, force: bool = False) -> None:
+            with core_lock:
+                if not force and now - last_status_ns[0] < 200_000_000:
+                    return
+                last_status_ns[0] = int(now)
+                try:
+                    bridge_pub.publish(String(data=json.dumps(core.status_dict(now), sort_keys=True,
+                                                              separators=(",", ":"), ensure_ascii=False)))
+                except Exception as exc:  # pragma: no cover - defensive ROS boundary
+                    rospy.logerr("person_follow_stage2_bridge: status publish failed: %s", exc)
+
+        def drain_outbox() -> None:
+            with core_lock:
+                # Stops first: a safety stop never waits behind a goal.
+                for stop in core.pop_outbound_stops():
+                    msg = PoseStamped()
+                    msg.header.stamp = stamp_time(stop.stamp_ns)
+                    msg.header.frame_id = "map"
+                    stop_pub.publish(msg)
+                for goal in core.pop_outbound_goals():
+                    msg = PoseStamped()
+                    msg.header.stamp = stamp_time(goal.issue_stamp_ns)
+                    if int(msg.header.stamp.to_nsec()) != int(goal.issue_stamp_ns):
+                        rospy.logfatal("person_follow_stage2_bridge: issue stamp precision check failed")
+                        continue
+                    msg.header.frame_id = "map"
+                    msg.pose.position.x = float(goal.x_m)
+                    msg.pose.position.y = float(goal.y_m)
+                    msg.pose.position.z = 0.0
+                    msg.pose.orientation.x = float(goal.qx)
+                    msg.pose.orientation.y = float(goal.qy)
+                    msg.pose.orientation.z = float(goal.qz)
+                    msg.pose.orientation.w = float(goal.qw)
+                    goal_pub.publish(msg)
+                    # rospy overwrites msg.header.seq during publish(); record the
+                    # value actually sent for auxiliary logging only.
+                    core.note_goal_published(msg.header.seq)
+
+        def on_person_status(msg: String) -> None:
+            with core_lock:
+                now = now_ns()
+                core.on_person_status(now, str(msg.data))
+                drain_outbox()
+                publish_bridge_status(now)
+
+        def on_goal_shadow(msg: PoseStamped) -> None:
+            with core_lock:
+                now = now_ns()
+                q = msg.pose.orientation
+                shadow = ShadowGoal(stamp_ns=int(msg.header.stamp.to_nsec()),
+                                    frame_id=str(msg.header.frame_id),
+                                    x_m=float(msg.pose.position.x), y_m=float(msg.pose.position.y),
+                                    qx=float(q.x), qy=float(q.y), qz=float(q.z), qw=float(q.w))
+                core.on_goal_shadow(now, shadow)
+                drain_outbox()
+                publish_bridge_status(now)
+
+        def on_goal_context(msg: String) -> None:
+            with core_lock:
+                now = now_ns()
+                core.on_goal_context(now, str(msg.data))
+                drain_outbox()
+                publish_bridge_status(now)
+
+        def on_execution_status(msg: String) -> None:
+            with core_lock:
+                now = now_ns()
+                core.on_execution_status(now, str(msg.data))
+                drain_outbox()
+                publish_bridge_status(now)
+
+        def on_controller_status(msg: String) -> None:
+            with core_lock:
+                core.on_controller_status(now_ns(), str(msg.data))
+
+        def on_cmd_vel(msg: Twist) -> None:
+            with core_lock:
+                now = now_ns()
+                core.on_cmd_vel(now, float(msg.linear.x), float(msg.linear.y))
+                drain_outbox()
+                publish_bridge_status(now)
+
+        def on_task_stop(msg: PoseStamped) -> None:
+            with core_lock:
+                now = now_ns()
+                core.on_external_stop(now, int(msg.header.stamp.to_nsec()))
+                drain_outbox()
+                publish_bridge_status(now)
+
+        def on_timer(_event: object) -> None:
+            with core_lock:
+                now = now_ns()
+                if now - last_speed_probe_ns[0] >= 1_000_000_000:
+                    last_speed_probe_ns[0] = now
+                    res, params = _probe_speed_guard(lease, session_path, cfg.speed_limit_mps)
+                    core.apply_speed_guard(now, res.ok, res.reason, params)
+                goal_conn = goal_pub.get_num_connections() > 0
+                stop_conn = stop_pub.get_num_connections() >= 2
+                core.set_transport_ready(goal_conn, stop_conn)
+                core.tick(now)
+                drain_outbox()
+                publish_bridge_status(now)
+
+        rospy.Subscriber("/person_follow/status", String, on_person_status, queue_size=10)
+        rospy.Subscriber("/person_follow/goal_shadow", PoseStamped, on_goal_shadow, queue_size=10)
+        rospy.Subscriber("/navigation/goal_context", String, on_goal_context, queue_size=10)
+        rospy.Subscriber("/navigation/execution_status", String, on_execution_status, queue_size=10)
+        rospy.Subscriber("/navigation/controller_status", String, on_controller_status, queue_size=10)
+        rospy.Subscriber("/control/cmd_vel", Twist, on_cmd_vel, queue_size=50)
+        rospy.Subscriber("/task/stop", PoseStamped, on_task_stop, queue_size=10)
+        timer = rospy.Timer(rospy.Duration(0.05), on_timer)
+
+        def on_shutdown() -> None:
+            try:
+                with core_lock:
+                    now = now_ns()
+                    core.on_shutdown(now)
+                    drain_outbox()
+            except Exception:
+                pass
+
+        rospy.on_shutdown(on_shutdown)
+        try:
+            rospy.spin()
+        finally:
+            try:
+                timer.shutdown()
+            except Exception:
+                pass
+            with core_lock:
+                core.on_shutdown(now_ns())
+                drain_outbox()
+    finally:
+        lease.release()
+
+
+if __name__ == "__main__":
+    main()
