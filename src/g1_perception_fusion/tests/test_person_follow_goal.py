@@ -290,6 +290,17 @@ class WatchdogAndLossTests(unittest.TestCase):
         sim.tick(101.36)  # timer-only path; no track callback at this time
         self.assertEqual(sim.core.state, pf.CANCEL_LOST)
 
+    def test_lost_threshold_029_holds_and_031_cancels(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        for t in (101.05, 101.10, 101.15, 101.20, 101.25, 101.30, 101.34):
+            sim.feed(t, [])
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "LOST_PENDING")
+        sim.feed(101.36, [])  # 0.31 s after the first fresh missing frame
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+
     def test_second_person_within_radius_is_ambiguous_latch(self):
         sim = Sim()
         enroll(sim)
@@ -330,6 +341,13 @@ class OdomAndMapTests(unittest.TestCase):
         core2.on_odom(pf.OdomSample.from_xy_yaw(1.0, 0.0, 0.0, 0.0))
         core2.on_odom(pf.OdomSample.from_xy_yaw(1.3, 1.0, 0.0, 0.0))
         self.assertIsNone(core2._interpolate_odom(1.03))  # nearest 30 ms but bracket 300 ms > 200 ms
+
+    def test_odom_nearest_049_passes_and_051_rejected(self):
+        core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        core.on_odom(pf.OdomSample.from_xy_yaw(1.0, 0.0, 0.0, 0.0))
+        core.on_odom(pf.OdomSample.from_xy_yaw(1.102, 1.02, 0.0, 0.0))
+        self.assertIsNotNone(core._interpolate_odom(1.049))  # nearest 49 ms, bracket 102 ms
+        self.assertIsNone(core._interpolate_odom(1.051))     # nearest 51 ms > 50 ms
 
     def test_odom_rejects_bad_frame_nan_nonunit_and_out_of_order(self):
         core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
@@ -485,6 +503,22 @@ class GoalThrottleAndFallbackTests(unittest.TestCase):
         # robot (0,0), person (2,0) -> target (0.5,0), yaw points +x toward person = 0
         self.assertAlmostEqual(g.yaw_rad, 0.0, places=6)
         self.assertEqual(g.target_id, 1)
+
+    def test_would_be_counters_reset_on_new_enrollment(self):
+        sim = Sim()
+        enroll(sim)
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        self.assertEqual(sim.core.on_command("cancel", sim.t + 0.05), "ACCEPTED")
+        self.assertEqual(sim.core.state, pf.CANCEL_MANUAL)
+        self.assertEqual(sim.core.on_command("relock", sim.t + 0.10), "ACCEPTED")
+        self.assertEqual(sim.core.state, pf.ARMED)
+        sim.feed(sim.t + 0.15, [obs(1, 2.0, 0.0)])
+        t0 = sim.t + 0.15
+        for i in range(1, 21):
+            sim.feed(round(t0 + i * 0.05, 6), [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        self.assertEqual(sim.core.would_be_supersede_count, 0)
 
     def test_status_dict_has_required_safety_fields(self):
         sim = Sim()
