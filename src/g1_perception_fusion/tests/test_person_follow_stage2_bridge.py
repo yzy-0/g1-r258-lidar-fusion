@@ -758,7 +758,15 @@ class ShadowGuardTests(unittest.TestCase):
                                   shadow(T0 + 300_000_000, x=1.0, y=0.5,
                                          stamp_ns=T0 + 250_000_000))
         self.assertFalse(ok)
+        # A stale pose alone is one of the two transient reasons: the goal is
+        # staged (not immediately rejected) until its 250 ms source age runs
+        # out; tick() then expires it with the original reason.
+        self.assertIsNotNone(core3.pending_shadow)
+        self.assertIsNone(core3.last_reject_reason)
+        core3.tick(T0 + 500_000_001)
         self.assertEqual(core3.last_reject_reason, "SHORT_PATH_POSE_STALE")
+        self.assertEqual(core3.rejected_shadow_count, 1)
+        self.assertIsNone(core3.pending_shadow)
         # max_speed * pose_age is added to the 0.60 m guard
         core4 = make_core(T0)
         core4.on_person_status(T0 + 250_000_000, json.dumps(pstatus(2)))
@@ -830,6 +838,162 @@ class ShadowGuardTests(unittest.TestCase):
         self.assertEqual(core2.state, pf.BRIDGE_STOPPING)
         self.assertEqual(core2.pop_outbound_goals(), [])
         self.assertIn("BRIDGE_STATE", core2.last_reject_reason)
+
+
+class PendingShadowTests(unittest.TestCase):
+    def _staged(self):
+        """Stage one shadow while the last cached status is still ARMED."""
+        core = make_core(T0)
+        core.on_person_status(T0, json.dumps(pstatus(
+            2, state="ARMED", reason="WAITING_FOR_ENROLLMENT", locked_id=None)))
+        ok = core.on_goal_shadow(T0, shadow(T0, x=1.0, y=0.5, stamp_ns=T0))
+        self.assertFalse(ok)
+        self.assertIsNotNone(core.pending_shadow)
+        self.assertEqual(core.issued_goal_count, 0)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        self.assertEqual(core.rejected_shadow_count, 0)
+        return core
+
+    def test_goal_shadow_before_following_status_issues_within_250ms(self):
+        core = self._staged()
+        self.assertEqual(core.rejected_shadow_count, 0)
+        self.assertIsNone(core.last_reject_reason)
+        self.assertEqual(core.pending_shadow_reason, "PERSON_STATUS_NOT_FOLLOWING")
+        core.on_person_status(T0 + 100_000_000, json.dumps(pstatus(
+            3, state="FOLLOWING", reason="FOLLOWING", locked_id=7)))
+        self.assertEqual(core.state, pf.BRIDGE_PENDING_ACK)
+        self.assertEqual(core.issued_goal_count, 1)
+        self.assertIsNone(core.pending_shadow)
+        goals = core.pop_outbound_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertEqual(goals[0].x_m, 1.0)
+        self.assertEqual(goals[0].y_m, 0.5)
+        self.assertEqual(goals[0].issue_stamp_ns, T0 + 100_000_000)
+        self.assertEqual(core.pending_issue_stamp_ns, goals[0].issue_stamp_ns)
+        self.assertEqual(core.rejected_shadow_count, 0)
+
+    def test_pending_shadow_expires_at_source_shadow_250ms_and_counts_rejected(self):
+        core = self._staged()
+        core.tick(T0 + 250_000_000)  # exactly at the source age boundary
+        self.assertIsNotNone(core.pending_shadow)
+        self.assertEqual(core.rejected_shadow_count, 0)
+        core.tick(T0 + 250_000_001)
+        self.assertIsNone(core.pending_shadow)
+        self.assertEqual(core.rejected_shadow_count, 1)
+        self.assertEqual(core.last_reject_reason, "PERSON_STATUS_NOT_FOLLOWING")
+        self.assertEqual(core.issued_goal_count, 0)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        # A later FOLLOWING status must not revive the expired target.
+        core.on_person_status(T0 + 300_000_000, json.dumps(pstatus(
+            3, state="FOLLOWING", reason="FOLLOWING", locked_id=7)))
+        self.assertEqual(core.issued_goal_count, 0)
+        self.assertIsNone(core.pending_shadow)
+        self.assertEqual(core.pop_outbound_goals(), [])
+
+    def test_fresh_pose_issues_pending_shadow_that_was_pose_stale(self):
+        core = make_core(T0)
+        t = T0 + 300_000_000
+        core.on_person_status(t, json.dumps(pstatus(2)))
+        ok = core.on_goal_shadow(t, shadow(
+            t, x=1.0, y=0.5, stamp_ns=T0 + 250_000_000))
+        self.assertFalse(ok)
+        self.assertIsNotNone(core.pending_shadow)
+        self.assertEqual(core.pending_shadow_reason, "SHORT_PATH_POSE_STALE")
+        self.assertEqual(core.issued_goal_count, 0)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        # Fresh execution_status (pose + controller streams) arrives within
+        # the original 250 ms source-shadow lifetime.
+        core.on_execution_status(t + 10_000_000, json.dumps(exec_status()))
+        self.assertEqual(core.issued_goal_count, 1)
+        self.assertEqual(core.pending_issue_stamp_ns, t + 10_000_000)
+        self.assertIsNone(core.pending_shadow)
+        goals = core.pop_outbound_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertEqual(goals[0].x_m, 1.0)
+        self.assertEqual(core.pop_outbound_stops(), [])
+
+    def test_cancel_distance_hold_idle_armed_clear_without_revival(self):
+        cases = {
+            "CANCEL_LOST": pstatus(3, state="CANCEL_LOST", reason="CANCEL_LOST",
+                                   locked_id=None),
+            "DISTANCE_HOLD": pstatus(3, state="HOLD", reason="DISTANCE_HOLD",
+                                     locked_id=None),
+            "IDLE": pstatus(3, state="IDLE", reason="DISARMED", locked_id=None),
+            "ARMED": pstatus(3, state="ARMED", reason="WAITING_FOR_ENROLLMENT",
+                             locked_id=None),
+        }
+        for label, st in cases.items():
+            with self.subTest(label=label):
+                core = self._staged()
+                core.on_person_status(T0 + 10_000_000, json.dumps(st))
+                self.assertIsNone(core.pending_shadow)
+                self.assertEqual(core.issued_goal_count, 0)
+                # Subsequent FOLLOWING inside the old 250 ms window cannot
+                # revive the cleared target.
+                core.on_person_status(T0 + 20_000_000, json.dumps(pstatus(
+                    4, state="FOLLOWING", reason="FOLLOWING", locked_id=7)))
+                self.assertEqual(core.issued_goal_count, 0)
+                self.assertIsNone(core.pending_shadow)
+                self.assertEqual(core.pop_outbound_goals(), [])
+
+    def test_external_goal_context_and_fault_clear_pending(self):
+        core = self._staged()
+        core.on_goal_context(T0 + 10_000_000, json.dumps({
+            "goal_source_stamp_ns": str(T0 + 999_999),
+            "goal_key": "foreign-goal"}))
+        self.assertIsNone(core.pending_shadow)
+        self.assertEqual(core.state, pf.BRIDGE_YIELDED)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        self.assertEqual(core.pop_outbound_stops(), [])
+        core.on_person_status(T0 + 20_000_000, json.dumps(pstatus(
+            3, state="FOLLOWING", reason="FOLLOWING", locked_id=7)))
+        self.assertEqual(core.issued_goal_count, 0)
+        self.assertEqual(core.pop_outbound_goals(), [])
+
+        core = self._staged()
+        core.apply_speed_guard(T0 + 10_000_000, False, "SPEED_DRIFT", SPEED_PARAMS)
+        self.assertIsNone(core.pending_shadow)
+        self.assertEqual(core.state, pf.FAULT_SPEED_CAP_MISMATCH)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        core.on_person_status(T0 + 20_000_000, json.dumps(pstatus(
+            3, state="FOLLOWING", reason="FOLLOWING", locked_id=7)))
+        self.assertEqual(core.issued_goal_count, 0)
+        self.assertEqual(core.pop_outbound_goals(), [])
+
+    def test_newer_shadow_overwrites_old_pending(self):
+        core = self._staged()
+        old_stamp = T0
+        new_stamp = T0 + 50_000_000
+        ok = core.on_goal_shadow(new_stamp, shadow(
+            new_stamp, x=2.0, y=0.0, stamp_ns=new_stamp))
+        self.assertFalse(ok)
+        self.assertIsNotNone(core.pending_shadow)
+        self.assertEqual(core.pending_shadow.stamp_ns, new_stamp)
+        self.assertNotEqual(core.pending_shadow.stamp_ns, old_stamp)
+        self.assertEqual(core.pending_shadow.x_m, 2.0)
+        self.assertEqual(core.issued_goal_count, 0)
+        core.on_person_status(T0 + 100_000_000, json.dumps(pstatus(
+            3, state="FOLLOWING", reason="FOLLOWING", locked_id=7)))
+        self.assertEqual(core.issued_goal_count, 1)
+        goals = core.pop_outbound_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertEqual(goals[0].x_m, 2.0)
+        self.assertEqual(core.pending_shadow, None)
+
+    def test_only_transient_failures_are_staged(self):
+        core = make_core(T0)
+        core.on_person_status(T0, json.dumps(pstatus(
+            2, state="ARMED", reason="WAITING_FOR_ENROLLMENT", locked_id=None)))
+        # Not-following is transient, but a simultaneous short-path failure is
+        # a real static rejection: it must NOT be staged for a later retry.
+        ok = core.on_goal_shadow(T0, shadow(T0, x=0.5, y=0.0, stamp_ns=T0))
+        self.assertFalse(ok)
+        self.assertIsNone(core.pending_shadow)
+        self.assertEqual(core.rejected_shadow_count, 1)
+        self.assertEqual(core.last_reject_reason, "PERSON_STATUS_NOT_FOLLOWING")
+        self.assertEqual(core.issued_goal_count, 0)
+        # A condition that was already fresh-pose-too-close with FOLLOWING is
+        # rejected immediately as well (covered by the existing guard test).
 
 
 class ConcurrencyAndSmallTests(unittest.TestCase):

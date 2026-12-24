@@ -51,6 +51,12 @@ DISTANCE_HOLD_REASON = "DISTANCE_HOLD"
 TERMINAL_GOAL_REASONS = frozenset(("COMPLETED", "STOPPED", "SUPERSEDED"))
 STAGE1_FSM_ACTIVE_STATES = frozenset(("GEN_NEW_TRAJ", "REPLAN_TRAJ", "EXEC_TRAJ",
                                         "EMERGENCY_STOP", "WAIT_BLOCKED"))
+# TASK-027.1 follow-up: a goal shadow may be published by stage 1 immediately
+# before its paired FOLLOWING status (or before a fresh pose arrives).  Only
+# these two transient check failures may be staged, for one shadow at a time,
+# within the original shadow_max_age_ns window.
+TRANSIENT_GOAL_SHADOW_REASONS = frozenset((
+    "PERSON_STATUS_NOT_FOLLOWING", "SHORT_PATH_POSE_STALE"))
 SPEED_PARAM_KEYS = ("max_vx", "max_vy", "manager_max_vel", "optimization_max_vel")
 SPEED_PARAM_TOPICS = {
     "max_vx": "/closed_loop_controller/max_vx",
@@ -469,6 +475,14 @@ class Stage2BridgeCore:
         self.last_issued_stamp_ns: int = 0
         self.last_shadow_stamp_ns: Optional[int] = None
         self.last_issued_target: Optional[Tuple[float, float, float]] = None
+        # One latest staged goal shadow (TASK-027.1 follow-up).  It is never
+        # an issued goal/claim; it expires strictly at the source shadow's
+        # original shadow_max_age_ns deadline or on any invalidating event.
+        self.pending_shadow: Optional[ShadowGoal] = None
+        self.pending_shadow_norm: float = 1.0
+        self.pending_shadow_reason: Optional[str] = None
+        self.pending_shadow_deadline_ns: int = 0
+        self.pending_shadow_person_seq: Optional[int] = None
         self.last_stop_cutoff_guard_ns: int = 0
         self.cooldown_until_ns: int = 0
         self.stop_acknowledged = False
@@ -481,6 +495,8 @@ class Stage2BridgeCore:
 
     # ------------------------------------------------------------------ state
     def _set_state(self, new_state: str, reason: str, now_ns: int) -> None:
+        if new_state in LATCHED_STATES or new_state in STOPPING_OR_FAULT:
+            self._clear_pending_shadow()
         if new_state != self.state or reason != self.state_reason:
             self.state = new_state
             self.state_reason = reason
@@ -489,6 +505,13 @@ class Stage2BridgeCore:
     def _reject(self, reason: str) -> None:
         self.last_reject_reason = reason
         self.rejected_shadow_count += 1
+
+    def _clear_pending_shadow(self) -> None:
+        self.pending_shadow = None
+        self.pending_shadow_norm = 1.0
+        self.pending_shadow_reason = None
+        self.pending_shadow_deadline_ns = 0
+        self.pending_shadow_person_seq = None
 
     def _remember_retired(self, stamp: Optional[int]) -> None:
         if stamp is None:
@@ -597,36 +620,151 @@ class Stage2BridgeCore:
             qx=float(qx), qy=float(qy), qz=float(qz), qw=float(qw),
             source_shadow_stamp_ns=int(shadow.stamp_ns)))
 
-    def _issue_precondition_reason(self, now_ns: int) -> Optional[str]:
+    def _issue_precondition_reasons(self, now_ns: int) -> List[str]:
+        """All issue preconditions in the original priority order.
+
+        Returning the full ordered list lets the narrow pending-shadow path
+        prove that *only* the two transient checks are blocking.  The old
+        first-reason helper below is retained unchanged in behaviour.
+        """
         if self.state not in (BRIDGE_IDLE, BRIDGE_OWNED_ACTIVE):
-            return "BRIDGE_STATE:" + self.state
+            return ["BRIDGE_STATE:" + self.state]
+        reasons: List[str] = []
         if int(now_ns) < int(self.cooldown_until_ns):
-            return "STOP_COOLDOWN"
+            reasons.append("STOP_COOLDOWN")
         if not self.transport_ready:
-            return "TRANSPORT_NOT_READY"
+            reasons.append("TRANSPORT_NOT_READY")
         if not self.speed_guard_ok:
-            return "SPEED_GUARD_NOT_OK"
+            reasons.append("SPEED_GUARD_NOT_OK")
         if not self._valid_following_status(now_ns):
-            return "PERSON_STATUS_NOT_FOLLOWING"
+            reasons.append("PERSON_STATUS_NOT_FOLLOWING")
         if not self._nav_streams_fresh(now_ns):
-            return "NAV_STATUS_STALE"
+            reasons.append("NAV_STATUS_STALE")
+        else:
+            e = self.execution_status
+            assert e is not None
+            nav_active = e.get("navigation_active") is True
+            have_target = e.get("have_target") is True
+            fsm = e.get("fsm_state")
+            source = _parse_u64(e.get("goal_source_stamp_ns"))
+            fsm_active = fsm in STAGE1_FSM_ACTIVE_STATES
+            if self.state == BRIDGE_IDLE:
+                if nav_active or have_target or fsm != "WAIT_TARGET":
+                    reasons.append("NAV_NOT_IDLE")
+            else:  # OWNED_ACTIVE: only our currently-owned issue is allowed
+                if source is None or source != self.active_issue_stamp_ns:
+                    reasons.append("NAV_TARGET_NOT_OWNED")
+                if not (nav_active or have_target or fsm_active):
+                    reasons.append("NAV_NOT_ACTIVE")
+        return reasons
+
+    def _issue_precondition_reason(self, now_ns: int) -> Optional[str]:
+        reasons = self._issue_precondition_reasons(now_ns)
+        return reasons[0] if reasons else None
+
+    def _shadow_block_reasons(self, now_ns: int, shadow: ShadowGoal,
+                              norm: float) -> List[str]:
+        """Evaluate preconditions + short-path/idempotence without mutation.
+
+        Shape is checked by on_goal_shadow before this is called.  A list is
+        returned so the pending path can distinguish a transient status/pose
+        delay from any real safety rejection.
+        """
+        reasons = list(self._issue_precondition_reasons(now_ns))
+        if any(reason not in TRANSIENT_GOAL_SHADOW_REASONS for reason in reasons):
+            return reasons
         e = self.execution_status
-        assert e is not None
-        nav_active = e.get("navigation_active") is True
-        have_target = e.get("have_target") is True
-        fsm = e.get("fsm_state")
-        source = _parse_u64(e.get("goal_source_stamp_ns"))
-        own = self._known_own_stamps()
-        fsm_active = fsm in STAGE1_FSM_ACTIVE_STATES
-        if self.state == BRIDGE_IDLE:
-            if nav_active or have_target or fsm != "WAIT_TARGET":
-                return "NAV_NOT_IDLE"
-        else:  # OWNED_ACTIVE: only our currently-owned issue is allowed
-            if source is None or source != self.active_issue_stamp_ns:
-                return "NAV_TARGET_NOT_OWNED"
-            if not (nav_active or have_target or fsm_active):
-                return "NAV_NOT_ACTIVE"
-        return None
+        # If execution_status is missing here, _issue_precondition_reasons
+        # already returned NAV_STATUS_STALE (non-transient) above.
+        if e is None:
+            return reasons
+        if e.get("pose_valid") is not True:
+            reasons.append("SHORT_PATH_POSE_INVALID")
+        else:
+            pose = e.get("pose")
+            if (not isinstance(pose, (list, tuple)) or len(pose) < 2
+                    or not all(_finite(p) for p in pose[:2])):
+                reasons.append("SHORT_PATH_POSE_INVALID")
+            else:
+                pose_age_ns = int(now_ns) - int(self.execution_status_rx_ns or 0)
+                if pose_age_ns < 0 or pose_age_ns > self.cfg.pose_max_age_ns:
+                    reasons.append("SHORT_PATH_POSE_STALE")
+                else:
+                    px, py = float(pose[0]), float(pose[1])
+                    distance = math.hypot(float(shadow.x_m) - px,
+                                          float(shadow.y_m) - py)
+                    effective_min = (self.cfg.min_goal_distance_m
+                                     + self.cfg.speed_limit_mps * (pose_age_ns / 1e9))
+                    if distance < effective_min:
+                        reasons.append("SHORT_PATH_TOO_CLOSE")
+                    elif distance > self.cfg.max_goal_distance_m:
+                        reasons.append("GOAL_TOO_FAR")
+        if self.last_issued_target is not None:
+            lx, ly, lyaw = self.last_issued_target
+            yaw = _quat_yaw(shadow.qx / norm, shadow.qy / norm,
+                            shadow.qz / norm, shadow.qw / norm)
+            if (math.hypot(shadow.x_m - lx, shadow.y_m - ly)
+                    < self.cfg.goal_same_pos_tol_m
+                    and _angle_diff(yaw, lyaw) < self.cfg.goal_same_yaw_tol_rad):
+                reasons.append("GOAL_IDEMPOTENT_DUPLICATE")
+        return reasons
+
+    def _try_pending_shadow(self, now_ns: int) -> bool:
+        """Re-evaluate the one staged shadow after fresh status/pose input."""
+        shadow = self.pending_shadow
+        if shadow is None:
+            return False
+        now = int(now_ns)
+        if now > int(self.pending_shadow_deadline_ns):
+            reason = self.pending_shadow_reason or "SHADOW_STALE"
+            self._clear_pending_shadow()
+            self._reject(reason)
+            return False
+        reasons = self._shadow_block_reasons(now, shadow, self.pending_shadow_norm)
+        if not reasons:
+            norm = self.pending_shadow_norm
+            self._clear_pending_shadow()
+            self._issue_goal(now, shadow, norm)
+            return True
+        if all(reason in TRANSIENT_GOAL_SHADOW_REASONS for reason in reasons):
+            self.pending_shadow_reason = reasons[0]
+            return False
+        self._clear_pending_shadow()
+        self._reject(reasons[0])
+        return False
+
+    def _stage_pending_shadow(self, now_ns: int, shadow: ShadowGoal,
+                              norm: float, reason: str) -> None:
+        person = self.person_status or {}
+        seq = person.get("state_seq")
+        self.pending_shadow = shadow
+        self.pending_shadow_norm = norm
+        self.pending_shadow_reason = reason
+        self.pending_shadow_deadline_ns = int(shadow.stamp_ns) + self.cfg.shadow_max_age_ns
+        self.pending_shadow_person_seq = seq if isinstance(seq, int) and not isinstance(seq, bool) else None
+
+    def _pending_shadow_on_person_status(self, now_ns: int, p: Mapping[str, object]) -> None:
+        """Invalidate/advance pending shadow from a newly accepted status."""
+        if self.pending_shadow is None:
+            return
+        state = p.get("state")
+        reason = p.get("state_reason")
+        seq = p.get("state_seq")
+        baseline = self.pending_shadow_person_seq
+        seq_increased = (isinstance(seq, int) and not isinstance(seq, bool)
+                         and (baseline is None or seq > baseline))
+        invalidating = (
+            state in ("IDLE", "ARMED")
+            or (isinstance(state, str) and state.startswith("CANCEL_"))
+            or (state == "HOLD" and reason == DISTANCE_HOLD_REASON)
+        )
+        if invalidating and seq_increased:
+            # A new terminal/cancelled/armed/distance-hold status is a hard
+            # invalidation.  Never let this old target revive on later relock.
+            self._clear_pending_shadow()
+            return
+        if state == "FOLLOWING" and self._valid_following_status(now_ns):
+            self._try_pending_shadow(now_ns)
 
     def on_goal_shadow(self, now_ns: int, shadow: ShadowGoal) -> bool:
         now = int(now_ns)
@@ -659,47 +797,18 @@ class Stage2BridgeCore:
         # any other per-frame reason must not be resurrected later just because
         # the bridge becomes ready again.
         self.last_shadow_stamp_ns = int(shadow.stamp_ns)
-
-        pre = self._issue_precondition_reason(now)
-        if pre is not None:
-            self._reject(pre)
+        # A new valid shadow replaces any older pending one.  Old pending was
+        # never issued, and must never survive a newer candidate.
+        self._clear_pending_shadow()
+        reasons = self._shadow_block_reasons(now, shadow, norm)
+        if not reasons:
+            self._issue_goal(now, shadow, norm)
+            return True
+        if all(reason in TRANSIENT_GOAL_SHADOW_REASONS for reason in reasons):
+            self._stage_pending_shadow(now, shadow, norm, reasons[0])
             return False
-
-        # --- short-path / far-target guard with a FRESH robot pose only ---
-        e = self.execution_status
-        assert e is not None
-        if e.get("pose_valid") is not True:
-            self._reject("SHORT_PATH_POSE_INVALID")
-            return False
-        pose = e.get("pose")
-        if not isinstance(pose, (list, tuple)) or len(pose) < 2 or not all(_finite(p) for p in pose[:2]):
-            self._reject("SHORT_PATH_POSE_INVALID")
-            return False
-        pose_age_ns = now - int(self.execution_status_rx_ns or 0)
-        if pose_age_ns < 0 or pose_age_ns > self.cfg.pose_max_age_ns:
-            self._reject("SHORT_PATH_POSE_STALE")
-            return False
-        px, py = float(pose[0]), float(pose[1])
-        distance = math.hypot(float(shadow.x_m) - px, float(shadow.y_m) - py)
-        effective_min = self.cfg.min_goal_distance_m + self.cfg.speed_limit_mps * (pose_age_ns / 1e9)
-        if distance < effective_min:
-            self._reject("SHORT_PATH_TOO_CLOSE")
-            return False
-        if distance > self.cfg.max_goal_distance_m:
-            self._reject("GOAL_TOO_FAR")
-            return False
-
-        # --- idempotence relative to the last actually issued target ---
-        if self.last_issued_target is not None:
-            lx, ly, lyaw = self.last_issued_target
-            yaw = _quat_yaw(shadow.qx / norm, shadow.qy / norm, shadow.qz / norm, shadow.qw / norm)
-            if (math.hypot(shadow.x_m - lx, shadow.y_m - ly) < self.cfg.goal_same_pos_tol_m
-                    and _angle_diff(yaw, lyaw) < self.cfg.goal_same_yaw_tol_rad):
-                self._reject("GOAL_IDEMPOTENT_DUPLICATE")
-                return False
-
-        self._issue_goal(now, shadow, norm)
-        return True
+        self._reject(reasons[0])
+        return False
 
     # ---------------------------------------------------------- status inputs
     def _required_person_status_ok(self, p: Mapping[str, object]) -> bool:
@@ -738,6 +847,7 @@ class Stage2BridgeCore:
                 return  # older/out-of-order status on the same topic
         self.person_status = p
         self.person_status_rx_ns = now
+        self._pending_shadow_on_person_status(now, p)
 
         if self.state in LATCHED_STATES or self.state in STOPPING_OR_FAULT:
             return
@@ -787,6 +897,14 @@ class Stage2BridgeCore:
         return None
 
     def on_execution_status(self, now_ns: int, raw_status: object) -> None:
+        # A fresh pose can unblock a staged shadow whose only remaining
+        # blocker was the 250 ms pose-age check.  The state machine runs in
+        # the original order first; the staged-shadow retry is strictly
+        # read-only until it either issues or rejects.
+        self._on_execution_status_impl(int(now_ns), raw_status)
+        self._try_pending_shadow(int(now_ns))
+
+    def _on_execution_status_impl(self, now_ns: int, raw_status: object) -> None:
         now = int(now_ns)
         e = _json_obj(raw_status)
         valid = (e is not None and isinstance(e.get("fsm_state"), str)
@@ -1011,6 +1129,11 @@ class Stage2BridgeCore:
     def tick(self, now_ns: int) -> None:
         """20 Hz watchdog; safe to call from callback or an independent timer."""
         now = int(now_ns)
+        if (self.pending_shadow is not None
+                and now > int(self.pending_shadow_deadline_ns)):
+            reason = self.pending_shadow_reason or "SHADOW_STALE"
+            self._clear_pending_shadow()
+            self._reject(reason)
         if self.state == BRIDGE_STOPPING:
             if (not self.stop_acknowledged and self.last_stop_stamp_ns is not None
                     and now - self.last_stop_stamp_ns >= self.cfg.stop_retry_interval_ns
@@ -1076,6 +1199,10 @@ class Stage2BridgeCore:
             "previous_active_issue_stamp_ns": self.previous_active_issue_stamp_ns,
             "last_issued_stamp_ns": int(self.last_issued_stamp_ns),
             "last_shadow_stamp_ns": self.last_shadow_stamp_ns,
+            "pending_shadow_stamp_ns": (None if self.pending_shadow is None
+                                        else int(self.pending_shadow.stamp_ns)),
+            "pending_shadow_reason": self.pending_shadow_reason,
+            "pending_shadow_deadline_ns": int(self.pending_shadow_deadline_ns),
             "cooldown_until_ns": int(self.cooldown_until_ns),
             "last_stop_stamp_ns": self.last_stop_stamp_ns,
             "last_stop_cutoff_guard_ns": int(self.last_stop_cutoff_guard_ns),
