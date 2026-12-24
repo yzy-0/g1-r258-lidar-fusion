@@ -8,9 +8,12 @@ proxy clearance/backoff and goal-event counters).
 
 import ast
 import math
+import struct
 import sys
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS_DIR) not in sys.path:
@@ -411,11 +414,15 @@ class OdomAndMapTests(unittest.TestCase):
         sim.core.on_tracks([obs(1, 3.0, 0.0)], "base_link", stamp, stamp)
         self.assertEqual(sim.core.state, pf.HOLD)
         self.assertEqual(sim.core.state_reason, "WAITING_FOR_ODOM")
+        self.assertEqual(sim.core._odom_failure_reason, "NO_FUTURE_BRACKET")
+        self.assertIsNotNone(sim.core._pending_eval)
+        self.assertEqual(sim.core.odom_reject_count, 0)
         self.assertEqual(sim.core.pop_shadow_goals(), [])
         # The next odom sample supplies the upper bracket; retry resolves it.
         sim.add_odom_to(stamp + 0.005)
         sim.core.tick(stamp + 0.005)
         self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertIsNone(sim.core._pending_eval)
 
     def test_unresolved_odom_wait_becomes_stale_at_frame_timeout(self):
         sim = Sim()
@@ -525,7 +532,7 @@ class GoalThrottleAndFallbackTests(unittest.TestCase):
         enroll(sim)
         status = sim.core.status_dict(101.05)
         for key in ("state", "state_seq", "state_reason", "locked_id", "d_person", "frame_age_ms",
-                    "odom_dt_ms", "map_age_ms", "guard_kind", "blocked_backoff_m",
+                    "odom_dt_ms", "odom_reject_count", "map_age_ms", "guard_kind", "blocked_backoff_m",
                     "would_be_goal_count", "would_be_supersede_count", "lost_05s_counterfactual",
                     "last_command", "last_command_result", "last_command_time_s",
                     "enabled", "dry_run"):
@@ -534,6 +541,209 @@ class GoalThrottleAndFallbackTests(unittest.TestCase):
         self.assertEqual(status["enabled"], True)
         self.assertEqual(status["dry_run"], True)
         self.assertIn("hypothetical", status["would_be_supersede_note"])
+
+
+class HardeningTests(unittest.TestCase):
+    """TASK-026.1: lock, odom reason split, map jitter, backoff and CPU paths."""
+
+    def test_main_callbacks_share_one_rlock(self):
+        source = Path(pf.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "main")
+        assignments = []
+        for n in ast.walk(main):
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call):
+                if isinstance(n.value.func, ast.Attribute) and n.value.func.attr == "RLock":
+                    assignments.extend(t.id for t in n.targets if isinstance(t, ast.Name))
+        self.assertEqual(assignments.count("core_lock"), 1)
+        wrapped = ("on_tracks", "on_odom", "on_map", "on_command", "on_timer",
+                   "publish_status", "drain_goals")
+        for fn in ast.walk(main):
+            if isinstance(fn, ast.FunctionDef) and fn.name in wrapped:
+                has_lock_with = any(
+                    isinstance(n, ast.With) and any(
+                        isinstance(it.context_expr, ast.Name) and it.context_expr.id == "core_lock"
+                        for it in n.items)
+                    for n in ast.walk(fn))
+                self.assertTrue(has_lock_with, fn.name)
+        self.assertIn("_pointcloud_xy_for_state(core.state, msg)", source)
+
+    def test_concurrent_core_operations_under_single_lock(self):
+        sim = Sim()
+        enroll(sim)
+        core = sim.core
+        lock = threading.RLock()
+        errors = []
+        popped = []
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+
+        def worker(worker_id):
+            try:
+                barrier.wait(timeout=5)
+                for j in range(60):
+                    with lock:
+                        mode = j % 5
+                        if mode == 0:
+                            core.tick(101.0 + (j % 3) * 0.01)
+                        elif mode == 1:
+                            core.on_map_cloud(101.0, "map", FAR_MAP)
+                        elif mode == 2:
+                            core.on_tracks([obs(1, 2.0, 0.0)], "base_link", 101.0, 101.0)
+                        elif mode == 3:
+                            core.on_command("arm", 101.0)
+                        else:
+                            stamp = 101.0 + 0.0005 * ((worker_id * 60 + j) % 91)
+                            core.on_odom(pf.OdomSample.from_xy_yaw(stamp, 0.0, 0.0, 0.0))
+                        popped.extend(core.pop_shadow_goals())
+            except Exception as exc:  # captured and asserted on the main thread
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertTrue(all(not t.is_alive() for t in threads))
+        valid_states = {pf.IDLE, pf.ARMED, pf.ENROLLED, pf.FOLLOWING, pf.HOLD,
+                        pf.CANCEL_MANUAL, pf.CANCEL_TOO_CLOSE, pf.CANCEL_LOST,
+                        pf.CANCEL_AMBIGUOUS, pf.CANCEL_FAR, pf.CANCEL_STALE, pf.CANCEL_BLOCKED}
+        self.assertIn(core.state, valid_states)
+        seqs = [g.seq for g in popped]
+        self.assertEqual(len(seqs), len(set(seqs)), "a shadow goal must be popped at most once")
+        self.assertLessEqual(len(popped), core.would_be_goal_count)
+
+    def test_map_small_negative_clock_jitter_is_clamped(self):
+        core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        self.assertTrue(core.on_map_cloud(100.0, "map", FAR_MAP))
+        self.assertIsNone(core._map_ready(99.997))       # -3 ms: clamp to zero
+        self.assertEqual(core.map_age_ms, 0.0)
+        core.status_dict(99.997)
+        self.assertEqual(core.map_age_ms, 0.0)
+        self.assertEqual(core._map_ready(99.990), "MAP_STALE")  # -10 ms: still fail-closed
+
+    def test_missing_target_clears_pending_eval(self):
+        sim = Sim()
+        enroll(sim)
+        core = sim.core
+        self.assertGreater(len(core.pop_shadow_goals()), 0)
+        last_odom = core._odom_history[-1].stamp_s
+        stamp = last_odom + 0.005  # target frame has no upper odom bracket yet
+        core.on_map_cloud(stamp, "map", FAR_MAP)
+        core.on_tracks([obs(1, 3.0, 0.0)], "base_link", stamp, stamp)
+        self.assertEqual(core.state_reason, "WAITING_FOR_ODOM")
+        self.assertIsNotNone(core._pending_eval)
+
+        t_missing = stamp + 0.05
+        core.on_map_cloud(t_missing, "map", FAR_MAP)
+        core.on_tracks([], "base_link", t_missing, t_missing)
+        self.assertEqual(core.state, pf.HOLD)
+        self.assertEqual(core.state_reason, "LOST_PENDING")
+        self.assertIsNone(core._pending_eval)
+
+        # Now the old N-frame upper bracket arrives.  It must not resurrect the
+        # deferred target or produce the old frame's goal.
+        upper = pf.OdomSample.from_xy_yaw(stamp + 0.01, 0.0, 0.0, 0.0)
+        self.assertTrue(core.on_odom(upper, now_s=stamp + 0.06))
+        self.assertEqual(core.state_reason, "LOST_PENDING")
+        core.tick(stamp + 0.06)
+        self.assertEqual(core.state, pf.HOLD)
+        self.assertEqual(core.state_reason, "LOST_PENDING")
+        self.assertEqual(core.pop_shadow_goals(), [])
+
+    def test_closed_odom_bracket_failures_hold_invalid_and_time_out(self):
+        cases = (
+            ("NEAREST_LIMIT", (101.0, 101.12), 101.06),
+            ("BRACKET_LIMIT", (101.0, 101.23), 101.03),
+        )
+        for expected_reason, history, stamp in cases:
+            with self.subTest(reason=expected_reason):
+                sim = Sim()
+                enroll(sim)
+                core = sim.core
+                core.pop_shadow_goals()
+                core._odom_history = [
+                    pf.OdomSample.from_xy_yaw(s, 0.0, 0.0, 0.0) for s in history]
+                core.on_map_cloud(stamp, "map", FAR_MAP)
+                core.on_tracks([obs(1, 2.0, 0.0)], "base_link", stamp, stamp)
+                self.assertEqual(core._odom_failure_reason, expected_reason)
+                self.assertEqual(core.state, pf.HOLD)
+                self.assertEqual(core.state_reason, "ODOM_BRACKET_INVALID")
+                self.assertIsNone(core._pending_eval)
+                self.assertEqual(core.odom_reject_count, 1)
+                self.assertEqual(core.pop_shadow_goals(), [])
+                status = core.status_dict(stamp)
+                self.assertEqual(status["odom_reject_count"], 1)
+                core.tick(stamp + 0.251)
+                self.assertEqual(core.state, pf.CANCEL_STALE)
+
+    def test_blocked_backoff_m_is_goal_offset_delta(self):
+        sim = Sim()
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        sim.feed(101.05, [obs(1, 3.0, 0.0)], map_points=[(1.5, 0.1)])
+        core = sim.core
+        self.assertEqual(core.state, pf.FOLLOWING)
+        backoff = core.blocked_backoff
+        self.assertIsNotNone(backoff)
+        s_used = backoff["distance_from_person_m"]
+        self.assertGreater(s_used, sim.cfg.goal_offset_m)
+        self.assertAlmostEqual(core.blocked_backoff_m, s_used - sim.cfg.goal_offset_m, places=9)
+        self.assertAlmostEqual(backoff["distance_from_robot_m"], core.d_person_m - s_used, places=9)
+
+    def test_clearance_numpy_python_equivalence_and_invalid_inputs(self):
+        points = [(0.3, 0.4), (1.0, 1.0), (-0.2, 0.5)]
+        py_value = pf._clearance_python(points, 0.0, 0.0)
+        self.assertAlmostEqual(py_value, 0.5, places=9)
+        core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        self.assertTrue(core.on_map_cloud(100.0, "map", points))
+        self.assertAlmostEqual(core._clearance(0.0, 0.0), py_value, places=12)
+        self.assertIsNone(pf._clearance_python([], 0.0, 0.0))
+        bad = [(float("nan"), 1.0)]
+        self.assertIsNone(pf._clearance_python(bad, 0.0, 0.0))
+        empty_core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        self.assertFalse(empty_core.on_map_cloud(100.0, "map", []))
+        self.assertEqual(empty_core._map_invalid_reason, "EMPTY_MAP")
+        nan_core = pf.PersonFollowCore(pf.PersonFollowConfig(enabled=True, dry_run=True))
+        self.assertFalse(nan_core.on_map_cloud(100.0, "map", bad))
+        self.assertIsNone(nan_core._map_points)
+        if pf._np is None:
+            self.skipTest("numpy unavailable; pure-Python fallback checked")
+        np_value = pf._clearance_numpy(points, 0.0, 0.0)
+        self.assertAlmostEqual(np_value, py_value, places=12)
+        self.assertIsNone(pf._clearance_numpy([], 0.0, 0.0))
+        self.assertIsNone(pf._clearance_numpy(bad, 0.0, 0.0))
+
+    def test_pointcloud_xy_numpy_python_equivalence(self):
+        fields = [SimpleNamespace(name=n, offset=o) for n, o in
+                  (("x", 0), ("y", 4), ("z", 8), ("intensity", 12))]
+        values = [(1.0, 2.0), (-3.5, 4.25), (0.0, -0.0)]
+        payload = b"".join(struct.pack("<ffff", x, y, 0.25, 0.5) for x, y in values)
+        msg = SimpleNamespace(fields=fields, point_step=16, width=3, height=1, data=payload)
+        py_value = pf._pointcloud_xy(msg, use_numpy=False)
+        np_value = pf._pointcloud_xy(msg, use_numpy=True)
+        self.assertEqual(py_value, [(1.0, 2.0), (-3.5, 4.25), (0.0, 0.0)])
+        self.assertEqual(np_value, py_value)
+
+    def test_idle_and_cancel_states_skip_pointcloud_parse(self):
+        original = pf._pointcloud_xy
+        calls = []
+
+        def fake_parser(msg):
+            calls.append(msg)
+            return []
+
+        pf._pointcloud_xy = fake_parser
+        try:
+            for state in (pf.IDLE,) + pf.CANCEL_STATES:
+                self.assertIsNone(pf._pointcloud_xy_for_state(state, "fake"))
+            self.assertEqual(calls, [])
+            for state in (pf.ARMED,) + pf.LOCKED_STATES:
+                self.assertEqual(pf._pointcloud_xy_for_state(state, "fake"), [])
+            self.assertEqual(len(calls), 1 + len(pf.LOCKED_STATES))
+        finally:
+            pf._pointcloud_xy = original
 
 
 if __name__ == "__main__":

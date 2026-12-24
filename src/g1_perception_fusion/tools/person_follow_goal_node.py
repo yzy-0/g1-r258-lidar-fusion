@@ -24,9 +24,15 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple
+
+try:
+    import numpy as _np
+except Exception:  # optional acceleration; pure-Python fallback stays available
+    _np = None
 
 SHADOW_TOPIC_PREFIX = "/person_follow/"
 DEFAULT_GOAL_SHADOW_TOPIC = "/person_follow/goal_shadow"
@@ -34,6 +40,7 @@ DEFAULT_STATUS_TOPIC = "/person_follow/status"
 DEFAULT_COMMAND_TOPIC = "/person_follow/command"
 GUARD_KIND = "pointcloud_proxy"
 COMMANDS = ("arm", "relock", "cancel", "disarm")
+MAP_NEGATIVE_JITTER_S = 0.005
 
 # States
 IDLE = "IDLE"
@@ -332,6 +339,7 @@ class PersonFollowCore:
 
         self._odom_history: List[OdomSample] = []
         self._odom_error: Optional[str] = None
+        self.odom_reject_count = 0
         self._map_stamp_s: Optional[float] = None
         self._map_frame_id: Optional[str] = None
         self._map_points: Optional[Tuple[Tuple[float, float], ...]] = None
@@ -523,6 +531,8 @@ class PersonFollowCore:
         if self._map_invalid_reason:
             return self._map_invalid_reason
         age = float(now_s) - self._map_stamp_s
+        if -MAP_NEGATIVE_JITTER_S <= age < 0.0:
+            age = 0.0
         self.map_age_ms = age * 1000.0
         if age < 0.0 or age > self.cfg.map_max_age_s:
             return "MAP_STALE"
@@ -532,12 +542,12 @@ class PersonFollowCore:
         pts = self._map_points
         if not pts:
             return None
-        best = None
-        for px, py in pts:
-            d = math.hypot(px - x, py - y)
-            if best is None or d < best:
-                best = d
-        return best
+        if _np is not None:
+            try:
+                return _clearance_numpy(pts, x, y)
+            except Exception:
+                pass  # defensive: any optional-numpy issue falls back to pure Python
+        return _clearance_python(pts, x, y)
 
     # -------------------------------------------------------------- main feed
     def on_tracks(self, observations: Sequence[PersonObservation], msg_frame_id: str,
@@ -601,6 +611,8 @@ class PersonFollowCore:
         # IDLE / CANCEL_* stay latched.
 
     def _on_missing(self, now_s: float) -> None:
+        # A missing locked target invalidates any deferred frame immediately.
+        self._pending_eval = None
         if self._missing_since_now_s is None:
             self._missing_since_now_s = float(now_s)
         ms = float(now_s) - self._missing_since_now_s
@@ -636,6 +648,11 @@ class PersonFollowCore:
                 return
             if self._missing_since_now_s is not None and (now - self._missing_since_now_s) >= self.cfg.lost_timeout_s:
                 self._on_missing(now)
+                return
+            if (self.state == HOLD and self.state_reason == "ODOM_BRACKET_INVALID"
+                    and self.state_since_s is not None
+                    and (now - self.state_since_s) > self.cfg.frame_max_age_s):
+                self._cancel(CANCEL_STALE, "ODOM_BRACKET_INVALID_TIMEOUT", now)
                 return
             if self._pending_eval is not None:
                 target, people, stamp = self._pending_eval
@@ -738,14 +755,16 @@ class PersonFollowCore:
 
         odom = self._interpolate_odom(msg_stamp_s)
         if odom is None:
-            # No usable bracket yet (e.g. the interpolating odom sample is a
-            # few ms late) or one frame's odom gap exceeds limits.  Never
-            # extrapolate and never emit a goal in this state; retry when a
-            # new odom arrives or on the watchdog tick.  If it remains
-            # unresolved until the frame-age/stale budget expires, the
-            # watchdog latches CANCEL_STALE.
-            self._pending_eval = (target, tuple(valid_people), float(msg_stamp_s))
-            self._set_state(HOLD, "WAITING_FOR_ODOM", now_s)
+            # Never extrapolate and never emit a goal in either HOLD state.
+            # Only a missing upper bracket can be repaired by a later odom
+            # sample; closed-bracket failures are a per-frame rejection.
+            if self._odom_failure_reason == "NO_FUTURE_BRACKET":
+                self._pending_eval = (target, tuple(valid_people), float(msg_stamp_s))
+                self._set_state(HOLD, "WAITING_FOR_ODOM", now_s)
+            else:
+                self._pending_eval = None
+                self.odom_reject_count += 1
+                self._set_state(HOLD, "ODOM_BRACKET_INVALID", now_s)
             return
         map_err = self._map_ready(now_s)
         if map_err is not None:
@@ -785,7 +804,7 @@ class PersonFollowCore:
                 return
             tx, ty = fbx, fby
             self.map_clearance_m = fclear
-            self.blocked_backoff_m = float(d - s_used)
+            self.blocked_backoff_m = float(s_used - self.cfg.goal_offset_m)
             self.blocked_backoff = {
                 "original_x": float(px + self.cfg.goal_offset_m * ux),
                 "original_y": float(py + self.cfg.goal_offset_m * uy),
@@ -856,7 +875,10 @@ class PersonFollowCore:
             if self._last_track_stamp_s is not None:
                 self.frame_age_ms = (float(now_s) - self._last_track_stamp_s) * 1000.0
             if self._map_stamp_s is not None:
-                self.map_age_ms = (float(now_s) - self._map_stamp_s) * 1000.0
+                map_age = float(now_s) - self._map_stamp_s
+                if -MAP_NEGATIVE_JITTER_S <= map_age < 0.0:
+                    map_age = 0.0
+                self.map_age_ms = map_age * 1000.0
         last = self.last_goal
         return {
             "enabled": bool(self.cfg.enabled),
@@ -877,6 +899,7 @@ class PersonFollowCore:
             "map_age_ms": _finite_or_none(self.map_age_ms),
             "map_clearance_m": _finite_or_none(self.map_clearance_m),
             "odom_error": self._odom_error,
+            "odom_reject_count": int(self.odom_reject_count),
             "map_invalid_reason": self._map_invalid_reason,
             "guard_kind": self.guard_kind,
             "blocked_backoff_m": _finite_or_none(self.blocked_backoff_m),
@@ -967,7 +990,51 @@ def _ros_stamp_s(header: object) -> float:
     return float(header.stamp.to_sec())
 
 
-def _pointcloud_xy(msg: object) -> List[Tuple[float, float]]:
+def _clearance_python(points: Sequence[Tuple[float, float]], x: float, y: float) -> Optional[float]:
+    """Pure-Python nearest-point distance; None for empty/non-finite input."""
+    if not points or not (_finite(x) and _finite(y)):
+        return None
+    best = None
+    for p in points:
+        try:
+            px, py = float(p[0]), float(p[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (_finite(px) and _finite(py)):
+            return None
+        d = math.hypot(px - float(x), py - float(y))
+        if best is None or d < best:
+            best = d
+    return best
+
+
+def _clearance_numpy(points: Sequence[Tuple[float, float]], x: float, y: float) -> Optional[float]:
+    """Optional NumPy nearest-point path; same None-on-invalid contract."""
+    if _np is None:
+        return None
+    arr = _np.asarray(points, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] == 0:
+        return None
+    if not (_finite(x) and _finite(y)):
+        return None
+    if not bool(_np.all(_np.isfinite(arr))):
+        return None
+    return float(_np.min(_np.hypot(arr[:, 0] - float(x), arr[:, 1] - float(y))))
+
+
+def _map_parse_needed(state: str) -> bool:
+    """The full point-cloud parse is needed only while armed or locked."""
+    return state == ARMED or state in LOCKED_STATES
+
+
+def _pointcloud_xy_for_state(state: str, msg: object) -> Optional[List[Tuple[float, float]]]:
+    """Skip per-point cloud parsing entirely in IDLE and latched CANCEL states."""
+    if not _map_parse_needed(state):
+        return None
+    return _pointcloud_xy(msg)
+
+
+def _pointcloud_xy(msg: object, use_numpy: bool = True) -> List[Tuple[float, float]]:
     import struct
     fields = list(getattr(msg, "fields", []))
     offsets = {str(f.name): int(f.offset) for f in fields}
@@ -979,11 +1046,19 @@ def _pointcloud_xy(msg: object) -> List[Tuple[float, float]]:
     xo, yo = offsets["x"], offsets["y"]
     if step <= 0 or count <= 0 or len(data) < count * step:
         return []
+    if xo < 0 or yo < 0 or xo + 4 > step or yo + 4 > step:
+        return []
+    if use_numpy and _np is not None:
+        try:
+            dtype = _np.dtype({"names": ["x", "y"], "formats": ["<f4", "<f4"],
+                               "offsets": [xo, yo], "itemsize": step})
+            vals = _np.frombuffer(data, dtype=dtype, count=count)
+            return [(float(a), float(b)) for a, b in zip(vals["x"].tolist(), vals["y"].tolist())]
+        except Exception:
+            pass  # fall through to the guaranteed pure-Python path
     pts: List[Tuple[float, float]] = []
     for i in range(count):
         base = i * step
-        if xo + 4 > step or yo + 4 > step:
-            return []
         x = struct.unpack_from("<f", data, base + xo)[0]
         y = struct.unpack_from("<f", data, base + yo)[0]
         pts.append((float(x), float(y)))
@@ -1016,76 +1091,87 @@ def main() -> None:
         return
 
     core = PersonFollowCore(cfg, FrontZoneStandTrigger(cfg))
+    # rospy callbacks may be delivered from different threads.  One re-entrant
+    # lock covers every core.* access and the two bound ROS I/O helpers.
+    core_lock = threading.RLock()
     goal_pub = rospy.Publisher(goal_topic, PoseStamped, queue_size=10)
     status_pub = rospy.Publisher(status_topic, String, queue_size=10)
     last_status_now = [0.0]
 
     def publish_status(now_s: float, force: bool = False) -> None:
-        if not force and (now_s - last_status_now[0]) < cfg.status_period_s:
-            return
-        last_status_now[0] = float(now_s)
-        try:
-            status_pub.publish(String(data=json.dumps(core.status_dict(now_s), sort_keys=True,
-                                                      separators=(",", ":"), ensure_ascii=False)))
-        except Exception as exc:  # pragma: no cover - defensive ROS boundary
-            rospy.logerr("person_follow_goal_node: status publish failed: %s", exc)
+        with core_lock:
+            if not force and (now_s - last_status_now[0]) < cfg.status_period_s:
+                return
+            last_status_now[0] = float(now_s)
+            try:
+                status_pub.publish(String(data=json.dumps(core.status_dict(now_s), sort_keys=True,
+                                                          separators=(",", ":"), ensure_ascii=False)))
+            except Exception as exc:  # pragma: no cover - defensive ROS boundary
+                rospy.logerr("person_follow_goal_node: status publish failed: %s", exc)
 
     def drain_goals() -> None:
-        for g in core.pop_shadow_goals():
-            msg = PoseStamped()
-            msg.header.stamp = rospy.Time.from_sec(float(g.stamp_s))
-            msg.header.frame_id = "map"
-            msg.pose.position.x = float(g.x_m)
-            msg.pose.position.y = float(g.y_m)
-            msg.pose.position.z = 0.0
-            msg.pose.orientation.x = 0.0
-            msg.pose.orientation.y = 0.0
-            msg.pose.orientation.z = math.sin(float(g.yaw_rad) / 2.0)
-            msg.pose.orientation.w = math.cos(float(g.yaw_rad) / 2.0)
-            goal_pub.publish(msg)
+        with core_lock:
+            for g in core.pop_shadow_goals():
+                msg = PoseStamped()
+                msg.header.stamp = rospy.Time.from_sec(float(g.stamp_s))
+                msg.header.frame_id = "map"
+                msg.pose.position.x = float(g.x_m)
+                msg.pose.position.y = float(g.y_m)
+                msg.pose.position.z = 0.0
+                msg.pose.orientation.x = 0.0
+                msg.pose.orientation.y = 0.0
+                msg.pose.orientation.z = math.sin(float(g.yaw_rad) / 2.0)
+                msg.pose.orientation.w = math.cos(float(g.yaw_rad) / 2.0)
+                goal_pub.publish(msg)
 
     def on_tracks(msg: TrackedObject3DArray) -> None:
-        now = rospy.Time.now().to_sec()
-        header = msg.header
-        people = [_ros_obs_to_person(o, str(header.frame_id)) for o in msg.objects]
-        core.on_tracks(people, str(header.frame_id), _ros_stamp_s(header), now)
-        drain_goals()
-        publish_status(now)
+        with core_lock:
+            now = rospy.Time.now().to_sec()
+            header = msg.header
+            people = [_ros_obs_to_person(o, str(header.frame_id)) for o in msg.objects]
+            core.on_tracks(people, str(header.frame_id), _ros_stamp_s(header), now)
+            drain_goals()
+            publish_status(now)
 
     def on_odom(msg: Odometry) -> None:
-        now = rospy.Time.now().to_sec()
-        q = msg.pose.pose.orientation
-        p = msg.pose.pose.position
-        sample = OdomSample(stamp_s=_ros_stamp_s(msg.header), x_m=float(p.x), y_m=float(p.y),
-                            qx=float(q.x), qy=float(q.y), qz=float(q.z), qw=float(q.w),
-                            frame_id=str(msg.header.frame_id), child_frame_id=str(msg.child_frame_id))
-        core.on_odom(sample, now)
-        # A deferred odom-bracket evaluation may emit a shadow goal or a cancel.
-        drain_goals()
-        publish_status(now)
+        with core_lock:
+            now = rospy.Time.now().to_sec()
+            q = msg.pose.pose.orientation
+            p = msg.pose.pose.position
+            sample = OdomSample(stamp_s=_ros_stamp_s(msg.header), x_m=float(p.x), y_m=float(p.y),
+                                qx=float(q.x), qy=float(q.y), qz=float(q.z), qw=float(q.w),
+                                frame_id=str(msg.header.frame_id), child_frame_id=str(msg.child_frame_id))
+            core.on_odom(sample, now)
+            # A deferred odom-bracket evaluation may emit a shadow goal or a cancel.
+            drain_goals()
+            publish_status(now)
 
     def on_map(msg: PointCloud2) -> None:
-        try:
-            pts = _pointcloud_xy(msg)
-        except Exception as exc:  # pragma: no cover - defensive ROS boundary
-            rospy.logwarn("person_follow_goal_node: map cloud parse failed: %s", exc)
-            core.on_map_cloud(0.0, "", [])
-            return
-        core.on_map_cloud(_ros_stamp_s(msg.header), str(msg.header.frame_id), pts)
+        with core_lock:
+            try:
+                pts = _pointcloud_xy_for_state(core.state, msg)
+                if pts is None:
+                    return  # IDLE / latched CANCEL_*: skip expensive per-point parsing.
+                core.on_map_cloud(_ros_stamp_s(msg.header), str(msg.header.frame_id), pts)
+            except Exception as exc:  # pragma: no cover - defensive ROS boundary
+                rospy.logwarn("person_follow_goal_node: map cloud parse failed: %s", exc)
+                core.on_map_cloud(0.0, "", [])
 
     def on_command(msg: String) -> None:
-        now = rospy.Time.now().to_sec()
-        result = core.on_command(str(msg.data), now)
-        if not result.startswith("ACCEPTED"):
-            rospy.logwarn("person_follow_goal_node: command rejected: %s", result)
-        drain_goals()
-        publish_status(now, force=True)
+        with core_lock:
+            now = rospy.Time.now().to_sec()
+            result = core.on_command(str(msg.data), now)
+            if not result.startswith("ACCEPTED"):
+                rospy.logwarn("person_follow_goal_node: command rejected: %s", result)
+            drain_goals()
+            publish_status(now, force=True)
 
     def on_timer(_event: object) -> None:
-        now = rospy.Time.now().to_sec()
-        core.tick(now)
-        drain_goals()
-        publish_status(now)
+        with core_lock:
+            now = rospy.Time.now().to_sec()
+            core.tick(now)
+            drain_goals()
+            publish_status(now)
 
     rospy.Subscriber("/perception/tracked_objects_3d", TrackedObject3DArray, on_tracks, queue_size=10)
     rospy.Subscriber("/odom", Odometry, on_odom, queue_size=50)
