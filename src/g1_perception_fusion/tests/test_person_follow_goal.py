@@ -778,6 +778,104 @@ class HardeningTests(unittest.TestCase):
         finally:
             pf._pointcloud_xy = original
 
+    def test_auto_rearm_after_lost_disabled_by_default(self):
+        sim = Sim()
+        enroll(sim)
+        sim.feed(101.1, [])
+        sim.feed(101.45, [])
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        self.assertFalse(sim.core.status_dict(101.45)["auto_rearm_after_lost"])
+        sim.core.tick(103.0)
+        sim.feed(103.1, [obs(2, 1.8, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+
+    def test_auto_rearm_after_lost_rearms_after_delay_and_relocks_safely(self):
+        sim = Sim(
+            lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            auto_rearm_after_lost=True, auto_rearm_delay_s=0.5,
+            confirm_duration_s=0.8, enroll_x_max_m=2.6, enroll_y_abs_max_m=0.7,
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            fallback_min_person_distance_m=0.9, min_goal_from_robot_m=0.65,
+        )
+        for i in range(10):
+            sim.feed(100.0 + i * 0.1, [obs(1, 2.0, 0.0)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        sim.core.pop_shadow_goals()
+
+        # Brief occlusion (< 1.5 s) stays LOST_PENDING and recovers seamlessly.
+        sim.feed(101.0, [])
+        sim.feed(102.2, [])
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "LOST_PENDING")
+        sim.feed(102.3, [obs(1, 2.2, 0.0)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+
+        # True loss (>= 1.5 s) enters CANCEL_LOST first (so bridge stops).
+        sim.feed(102.4, [])
+        sim.feed(103.95, [])
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        # Before auto_rearm_delay_s (0.5 s), must remain CANCEL_LOST.
+        sim.core.tick(104.35)
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        # After >= 0.5 s delay, transitions to ARMED automatically.
+        sim.core.tick(104.50)
+        self.assertEqual(sim.core.state, pf.ARMED)
+        self.assertEqual(sim.core.state_reason, "AUTO_REARM_AFTER_LOST")
+        self.assertIsNone(sim.core.locked_id)
+
+        # Second person within ambiguity radius blocks automatic re-lock.
+        for i in range(10):
+            sim.feed(104.6 + i * 0.1, [obs(2, 2.2, 0.0), obs(3, 2.2, 0.4)])
+        self.assertEqual(sim.core.state, pf.ARMED)
+
+        # Once single unambiguous person returns in front, re-locks and resumes.
+        for i in range(10):
+            sim.feed(105.7 + i * 0.1, [obs(2, 2.2, 0.0)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.locked_id, 2)
+        self.assertTrue(len(sim.core.pop_shadow_goals()) >= 1)
+
+    def test_auto_rearm_never_overrides_manual_cancel_disarm_or_safety_cancels(self):
+        kw = dict(
+            lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            auto_rearm_after_lost=True, auto_rearm_delay_s=0.2,
+        )
+        # 1) Manual cancel stays latched.
+        sim = Sim(**kw)
+        enroll(sim)
+        self.assertEqual(sim.core.on_command("cancel", 101.1), "ACCEPTED")
+        self.assertEqual(sim.core.state, pf.CANCEL_MANUAL)
+        sim.core.tick(105.0)
+        sim.feed(105.1, [obs(1, 1.8, 0.0)])
+        self.assertEqual(sim.core.state, pf.CANCEL_MANUAL)
+
+        # 2) Disarm (IDLE) stays IDLE.
+        sim2 = Sim(**kw)
+        enroll(sim2)
+        self.assertEqual(sim2.core.on_command("disarm", 101.1), "ACCEPTED")
+        self.assertEqual(sim2.core.state, pf.IDLE)
+        sim2.core.tick(105.0)
+        sim2.feed(105.1, [obs(1, 1.8, 0.0)])
+        self.assertEqual(sim2.core.state, pf.IDLE)
+
+        # 3) Ambiguity cancel stays latched.
+        sim3 = Sim(**kw)
+        enroll(sim3)
+        sim3.feed(101.1, [obs(1, 2.0, 0.0), obs(2, 2.0, 0.3)])
+        self.assertEqual(sim3.core.state, pf.CANCEL_AMBIGUOUS)
+        sim3.core.tick(105.0)
+        sim3.feed(105.1, [obs(1, 1.8, 0.0)])
+        self.assertEqual(sim3.core.state, pf.CANCEL_AMBIGUOUS)
+
+        # 4) Too-close cancel stays latched.
+        sim4 = Sim(**kw)
+        enroll(sim4)
+        sim4.feed(101.1, [obs(1, 0.8, 0.0)])
+        self.assertEqual(sim4.core.state, pf.CANCEL_TOO_CLOSE)
+        sim4.core.tick(105.0)
+        sim4.feed(105.1, [obs(1, 1.8, 0.0)])
+        self.assertEqual(sim4.core.state, pf.CANCEL_TOO_CLOSE)
+
 
 if __name__ == "__main__":
     unittest.main()

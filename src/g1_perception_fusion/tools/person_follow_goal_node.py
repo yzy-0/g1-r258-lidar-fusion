@@ -107,6 +107,8 @@ class PersonFollowConfig:
     frame_max_age_s: float = 0.25
     lost_timeout_s: float = 0.3
     counterfactual_lost_timeout_s: float = 0.5
+    auto_rearm_after_lost: bool = False
+    auto_rearm_delay_s: float = 0.5
     ambiguity_radius_m: float = 0.6
     too_close_m: float = 1.1
     hold_max_m: float = 1.6
@@ -165,6 +167,10 @@ class PersonFollowConfig:
             raise ValueError("odom_history_s must cover odom_max_bracket_gap_s")
         if self.counterfactual_lost_timeout_s <= self.lost_timeout_s:
             raise ValueError("counterfactual timeout must exceed lost_timeout_s")
+        if self.auto_rearm_after_lost is not True and self.auto_rearm_after_lost is not False:
+            raise ValueError("invalid auto_rearm_after_lost")
+        if not _finite(self.auto_rearm_delay_s) or float(self.auto_rearm_delay_s) < 0.0:
+            raise ValueError("invalid auto_rearm_delay_s")
         if self.goal_offset_m <= 0.0 or self.min_clearance_m <= 0.0:
             raise ValueError("invalid goal/clearance distance")
         if not _finite(self.min_goal_from_robot_m) or self.min_goal_from_robot_m < 0.0:
@@ -403,6 +409,22 @@ class PersonFollowCore:
         self.trigger.reset()
         self._set_state(ARMED, reason, now_s)
 
+    def _maybe_auto_rearm_after_lost(self, now_s: float) -> bool:
+        """Optionally return CANCEL_LOST -> ARMED after a stop-confirm delay.
+
+        Only CANCEL_LOST is eligible; manual cancel, disarm (IDLE), ambiguity,
+        too-close, stale, far, and blocked cancellations remain strictly latched.
+        Re-locking still goes through the full single-person/ambiguity trigger.
+        """
+        if self.cfg.auto_rearm_after_lost is not True or self.state != CANCEL_LOST:
+            return False
+        if self.state_since_s is None:
+            return False
+        if (float(now_s) - float(self.state_since_s)) < self.cfg.auto_rearm_delay_s:
+            return False
+        self._arm_or_relock(float(now_s), "AUTO_REARM_AFTER_LOST")
+        return True
+
     # --------------------------------------------------------------- commands
     def on_command(self, raw: object, now_s: float) -> str:
         """Process an operator command; return ACCEPTED or REJECTED:<reason>."""
@@ -583,6 +605,9 @@ class PersonFollowCore:
             people.append(o)
         valid_people = tuple(people)
 
+        if self.state == CANCEL_LOST:
+            self._maybe_auto_rearm_after_lost(now_s)
+
         if self.state == IDLE or self.state in CANCEL_STATES:
             return
 
@@ -591,6 +616,10 @@ class PersonFollowCore:
             event = self.trigger.observe(valid_people, stamp)
             if event is not None:
                 self._apply_enroll_event(event, valid_people, now_s)
+            return
+
+        if self.state == CANCEL_LOST:
+            self._maybe_auto_rearm_after_lost(now)
             return
 
         if self.state in LOCKED_STATES:
@@ -609,6 +638,10 @@ class PersonFollowCore:
             self._evaluate_target(target, valid_people, stamp, now_s)
 
     def _handle_frame_problem(self, now_s: float, reason: str) -> None:
+        if self.state == CANCEL_LOST:
+            self._maybe_auto_rearm_after_lost(now)
+            return
+
         if self.state in LOCKED_STATES:
             self._cancel(CANCEL_STALE, reason, now_s)
         elif self.state == ARMED:
@@ -643,6 +676,10 @@ class PersonFollowCore:
             if now - self._lost_counterfactual_since_now_s >= self.cfg.counterfactual_lost_timeout_s:
                 self.lost_05s_counterfactual += 1
                 self._lost_counterfactual_since_now_s = None
+
+        if self.state == CANCEL_LOST:
+            self._maybe_auto_rearm_after_lost(now)
+            return
 
         if self.state in LOCKED_STATES:
             if self._last_track_stamp_s is None:
@@ -929,6 +966,7 @@ class PersonFollowCore:
             "last_command": self.last_command,
             "last_command_result": self.last_command_result,
             "last_command_time_s": _finite_or_none(self.last_command_time_s),
+            "auto_rearm_after_lost": bool(self.cfg.auto_rearm_after_lost),
             "trigger_name": str(getattr(self.trigger, "name", type(self.trigger).__name__)),
             "trigger_is_placeholder": isinstance(self.trigger, FrontZoneStandTrigger),
         }
@@ -953,6 +991,10 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
     if raw_enabled is not True and raw_enabled is not False:
         rospy.logfatal("person_follow_goal_node: ~enabled must be a bool; refusing to start.")
         return None
+    raw_auto_rearm = rospy.get_param("~auto_rearm_after_lost", False)
+    if raw_auto_rearm is not True and raw_auto_rearm is not False:
+        rospy.logfatal("person_follow_goal_node: ~auto_rearm_after_lost must be a bool; refusing to start.")
+        return None
     cfg = PersonFollowConfig(
         enabled=(raw_enabled is True),
         dry_run=True,
@@ -964,6 +1006,8 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
         frame_max_age_s=_get_float_param("~frame_max_age_s", 0.25),
         lost_timeout_s=_get_float_param("~lost_timeout_s", 0.3),
         counterfactual_lost_timeout_s=_get_float_param("~counterfactual_lost_timeout_s", 0.5),
+        auto_rearm_after_lost=(raw_auto_rearm is True),
+        auto_rearm_delay_s=_get_float_param("~auto_rearm_delay_s", 0.5),
         ambiguity_radius_m=_get_float_param("~ambiguity_radius_m", 0.6),
         too_close_m=_get_float_param("~too_close_m", 1.1),
         hold_max_m=_get_float_param("~hold_max_m", 1.6),

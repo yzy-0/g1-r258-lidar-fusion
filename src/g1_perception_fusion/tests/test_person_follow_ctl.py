@@ -36,9 +36,13 @@ class PersonFollowCtlContractTests(unittest.TestCase):
 
     def test_default_stage1_profile_has_min_goal_guard_and_spacing(self):
         for item in (
-            '"_goal_offset_m:=1.2"', '"_hold_max_m:=1.4"',
-            '"_goal_min_displacement_m:=0.8"', '"_status_period_s:=0.05"',
-            '"_lost_timeout_s:=0.45"', '"_min_goal_from_robot_m:=0.65"',
+            '"_too_close_m:=0.8"', '"_hold_max_m:=1.2"',
+            '"_goal_offset_m:=1.0"', '"_fallback_min_person_distance_m:=0.9"',
+            '"_goal_min_displacement_m:=0.6"', '"_status_period_s:=0.05"',
+            '"_lost_timeout_s:=1.5"', '"_counterfactual_lost_timeout_s:=2.0"',
+            '"_auto_rearm_after_lost:=true"', '"_auto_rearm_delay_s:=0.5"',
+            '"_confirm_duration_s:=0.8"', '"_enroll_x_max_m:=2.6"',
+            '"_enroll_y_abs_max_m:=0.7"', '"_min_goal_from_robot_m:=0.65"',
         ):
             self.assertIn(item, self.text)
         self.assertIn("DEFAULT_STAGE1_ARGS=(", self.text)
