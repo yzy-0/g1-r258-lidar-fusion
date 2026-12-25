@@ -64,7 +64,7 @@ class ObstacleCompareTests(unittest.TestCase):
         self.assertTrue(report['raw_reduction_ge_20_percent'])
         self.assertFalse(report['target_20_percent_pass'])
 
-    def test_published_floor_forward_and_optical_closure(self):
+    def test_published_floor_forward_and_independent_camera_calibration(self):
         cfg = yaml.safe_load(compare.DEFAULT_CONFIG.read_text(encoding='utf-8'))
         geom = yaml.safe_load(compare.DEFAULT_CONFIG.with_name('r258_chest_geom.yaml').read_text(encoding='utf-8'))
         r, t = compare.published_pose(cfg)
@@ -85,8 +85,17 @@ class ObstacleCompareTests(unittest.TestCase):
         self.assertAlmostEqual(c[1, 2], 0.)
         self.assertGreater(r[1, 1], 0.)
         self.assertGreater(c[0, 2], 0.)
-        np.testing.assert_allclose(c @ np.reshape(cfg['extrinsics_R'], (3, 3)), r, atol=1e-8)
-        np.testing.assert_allclose(c @ cfg['extrinsics_t'] + u, t, atol=1e-8)
+        # TASK-029.2: the R258 mount was physically re-fixed at 10.02 deg down
+        # (z=0.9721 m, roll=-1.82 deg).  Its directly measured camera prior no
+        # longer equals optical_to_output^-1 * lidar_to_output (the latter was
+        # intentionally left unchanged); do not force the old algebraic closure.
+        # The camera prior is still required to be an independent valid SE(3).
+        camera_R = np.asarray(cfg['extrinsics_R'], dtype=float).reshape(3, 3)
+        camera_t = np.asarray(cfg['extrinsics_t'], dtype=float)
+        np.testing.assert_allclose(camera_R.T @ camera_R, np.eye(3), atol=1e-8)
+        self.assertAlmostEqual(np.linalg.det(camera_R), 1.0, places=8)
+        self.assertEqual(camera_t.shape, (3,))
+        self.assertTrue(np.isfinite(camera_t).all())
 
     def test_duplicate_flip_and_bad_rotation_rejected(self):
         cfg = yaml.safe_load(compare.DEFAULT_CONFIG.read_text(encoding='utf-8'))

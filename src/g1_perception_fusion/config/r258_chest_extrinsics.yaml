@@ -8,6 +8,8 @@ lidar_to_output_R: [0.98495319601, -0.006421181354, -0.17270196901, 0.0, 0.99930
 lidar_to_output_t: [0.0, 0.0, 1.230148905427]
 marker_lifetime_sec: 1.0
 cloud_max_age_ms: 500.0
-# Optical projection prior derived from the two output transforms. No 6-DoF acceptance.
-extrinsics_R: [-0.009866316442, -0.999939133837, -0.004938058429, -0.22802351473, 0.007058023789, -0.973630043205, 0.973605635014, -0.008480148664, -0.228079272509]
-extrinsics_t: [-0.009325474114, -0.215523939115, -0.114380727196]
+# TASK-029.2 (2026-12-25): R258 re-fixed at z=0.9721 m, pitch_down=10.02 deg,
+# roll=-1.82 deg.  Below is the SVD-orthogonalized (SO(3)) ground-plane prior;
+# reference from the 6,071-inlier floor fit (median residual 3.66 mm).
+extrinsics_R: [-0.0108630269915, -0.999914653424, 0.00725813417083, -0.341307999581, -0.00311488457785, -0.939946353212, 0.939888740259, -0.0126879218601, -0.341245033037]
+extrinsics_t: [-0.007519, -0.236258, -0.145323]
