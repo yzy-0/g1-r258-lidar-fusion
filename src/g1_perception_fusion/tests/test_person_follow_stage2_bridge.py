@@ -1071,12 +1071,14 @@ class HandoffGraceTests(unittest.TestCase):
         self.assertTrue(core.pop_outbound_stops())
 
     def test_goal_too_close_hold_is_non_stopping_while_owned(self):
-        core, g = make_owned()
-        core.on_person_status(T0 + 10_000_000, json.dumps(pstatus(
-            2, state="HOLD", reason="GOAL_TOO_CLOSE_TO_ROBOT")))
-        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
-        self.assertEqual(core.active_issue_stamp_ns, g.issue_stamp_ns)
-        self.assertEqual(core.pop_outbound_stops(), [])
+        for reason in ("GOAL_TOO_CLOSE_TO_ROBOT", "TARGET_BLOCKED"):
+            with self.subTest(reason=reason):
+                core, g = make_owned()
+                core.on_person_status(T0 + 10_000_000, json.dumps(pstatus(
+                    2, state="HOLD", reason=reason)))
+                self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+                self.assertEqual(core.active_issue_stamp_ns, g.issue_stamp_ns)
+                self.assertEqual(core.pop_outbound_stops(), [])
 
 
 class ConcurrencyAndSmallTests(unittest.TestCase):

@@ -876,6 +876,48 @@ class HardeningTests(unittest.TestCase):
         sim4.feed(105.1, [obs(1, 1.8, 0.0)])
         self.assertEqual(sim4.core.state, pf.CANCEL_TOO_CLOSE)
 
+    def test_lateral_fallback_finds_clear_spot_beside_chair(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            fallback_min_person_distance_m=0.9, min_goal_from_robot_m=0.65,
+            lateral_fallback_enabled=True, blocked_hold_instead_of_cancel=True,
+        )
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        # Chair sits squarely along the entire straight line between robot (0,0)
+        # and person (2.9, 0), blocking every straight-line backoff point.
+        chair_pts = [(x * 0.15, 0.0) for x in range(3, 18)]
+        sim.feed(102.5, [obs(1, 2.9, 0.0)], map_points=chair_pts)
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertIsNotNone(sim.core.blocked_backoff)
+        self.assertNotEqual(sim.core.blocked_backoff["lateral_deg"], 0.0)
+        self.assertGreaterEqual(sim.core.map_clearance_m, sim.cfg.min_clearance_m)
+        goals = sim.core.pop_shadow_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertGreaterEqual(math.hypot(goals[0].x_m, goals[0].y_m), 0.65)
+
+    def test_blocked_hold_instead_of_cancel_keeps_lock_and_resumes(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            fallback_min_person_distance_m=0.9, min_goal_from_robot_m=0.65,
+            lateral_fallback_enabled=True, blocked_hold_instead_of_cancel=True,
+        )
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        # Ring of obstacles completely surrounds the person at standoff radius.
+        ring = [(1.8 + 1.0 * math.cos(math.radians(a)), 1.0 * math.sin(math.radians(a)))
+                for a in range(0, 360, 10)]
+        ring += [(x * 0.1, 0.0) for x in range(4, 15)]
+        sim.feed(101.5, [obs(1, 1.8, 0.0)], map_points=ring)
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "TARGET_BLOCKED")
+        self.assertEqual(sim.core.locked_id, 1)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+        # Once the person steps past the obstacle (>1.0 m displacement), resumes.
+        sim.feed(102.6, [obs(1, 3.0, 0.0)], map_points=FAR_MAP)
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(len(sim.core.pop_shadow_goals()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

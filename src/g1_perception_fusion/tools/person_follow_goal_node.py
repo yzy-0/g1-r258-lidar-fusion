@@ -135,6 +135,8 @@ class PersonFollowConfig:
     fallback_robot_margin_m: float = 0.45
     fallback_min_person_distance_m: float = 1.1
     fallback_step_m: float = 0.04
+    lateral_fallback_enabled: bool = False
+    blocked_hold_instead_of_cancel: bool = False
 
     # Status publication (node layer uses this; core ignores it).
     status_period_s: float = 0.2
@@ -175,6 +177,10 @@ class PersonFollowConfig:
             raise ValueError("invalid goal/clearance distance")
         if not _finite(self.min_goal_from_robot_m) or self.min_goal_from_robot_m < 0.0:
             raise ValueError("invalid min_goal_from_robot_m")
+        if self.lateral_fallback_enabled is not True and self.lateral_fallback_enabled is not False:
+            raise ValueError("invalid lateral_fallback_enabled")
+        if self.blocked_hold_instead_of_cancel is not True and self.blocked_hold_instead_of_cancel is not False:
+            raise ValueError("invalid blocked_hold_instead_of_cancel")
 
 
 @dataclass(frozen=True)
@@ -841,7 +847,14 @@ class PersonFollowCore:
             return
         if clear < self.cfg.min_clearance_m:
             fbx, fby, s_used, fclear = self._find_fallback(px, py, rx, ry, d)
+            lateral_deg = 0.0
+            if fbx is None and self.cfg.lateral_fallback_enabled is True:
+                fbx, fby, s_used, fclear, lateral_deg = self._find_lateral_fallback(px, py, rx, ry, d)
             if fbx is None:
+                if self.cfg.blocked_hold_instead_of_cancel is True:
+                    self._record_outcome("HOLD_TARGET_BLOCKED")
+                    self._set_state(HOLD, "TARGET_BLOCKED", now_s)
+                    return
                 self._record_outcome("CANCEL_BLOCKED")
                 self._cancel(CANCEL_BLOCKED, "NO_FREE_TARGET_ALONG_LINE", now_s)
                 return
@@ -855,7 +868,8 @@ class PersonFollowCore:
                 "fallback_x": float(tx), "fallback_y": float(ty),
                 "fallback_clearance_m": float(fclear),
                 "distance_from_person_m": float(s_used),
-                "distance_from_robot_m": float(d - s_used),
+                "distance_from_robot_m": float(math.hypot(tx - rx, ty - ry)),
+                "lateral_deg": float(lateral_deg),
                 "guard_kind": GUARD_KIND,
             }
 
@@ -911,6 +925,26 @@ class PersonFollowCore:
                 return x, y, s, clearance
             s += self.cfg.fallback_step_m
         return None, None, None, None
+
+    def _find_lateral_fallback(self, px: float, py: float, rx: float, ry: float, d: float):
+        """Search symmetric arc candidates around the person when a chair blocks the line.
+
+        Keeps the standoff radius from the person and lets scan_planner handle
+        path obstacle avoidance to the clear landing spot beside the obstacle.
+        """
+        r_off = max(self.cfg.goal_offset_m, self.cfg.fallback_min_person_distance_m)
+        min_robot_dist = max(self.cfg.fallback_robot_margin_m, self.cfg.min_goal_from_robot_m)
+        base_ang = math.atan2(ry - py, rx - px)
+        for deg in (20.0, -20.0, 40.0, -40.0, 60.0, -60.0, 80.0, -80.0):
+            ang = base_ang + math.radians(deg)
+            x = px + r_off * math.cos(ang)
+            y = py + r_off * math.sin(ang)
+            if math.hypot(x - rx, y - ry) < min_robot_dist:
+                continue
+            clearance = self._clearance(x, y)
+            if clearance is not None and clearance >= self.cfg.min_clearance_m:
+                return x, y, r_off, clearance, deg
+        return None, None, None, None, 0.0
 
     # ---------------------------------------------------------------- outbox
     def pop_shadow_goals(self) -> List[GoalShadow]:
@@ -995,6 +1029,14 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
     if raw_auto_rearm is not True and raw_auto_rearm is not False:
         rospy.logfatal("person_follow_goal_node: ~auto_rearm_after_lost must be a bool; refusing to start.")
         return None
+    raw_lateral_fb = rospy.get_param("~lateral_fallback_enabled", False)
+    if raw_lateral_fb is not True and raw_lateral_fb is not False:
+        rospy.logfatal("person_follow_goal_node: ~lateral_fallback_enabled must be a bool; refusing to start.")
+        return None
+    raw_blocked_hold = rospy.get_param("~blocked_hold_instead_of_cancel", False)
+    if raw_blocked_hold is not True and raw_blocked_hold is not False:
+        rospy.logfatal("person_follow_goal_node: ~blocked_hold_instead_of_cancel must be a bool; refusing to start.")
+        return None
     cfg = PersonFollowConfig(
         enabled=(raw_enabled is True),
         dry_run=True,
@@ -1025,6 +1067,8 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
         fallback_robot_margin_m=_get_float_param("~fallback_robot_margin_m", 0.45),
         fallback_min_person_distance_m=_get_float_param("~fallback_min_person_distance_m", 1.1),
         fallback_step_m=_get_float_param("~fallback_step_m", 0.04),
+        lateral_fallback_enabled=(raw_lateral_fb is True),
+        blocked_hold_instead_of_cancel=(raw_blocked_hold is True),
         status_period_s=_get_float_param("~status_period_s", 0.2),
     )
     cfg.validate()

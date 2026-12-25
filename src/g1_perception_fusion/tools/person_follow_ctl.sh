@@ -54,6 +54,8 @@ DEFAULT_STAGE1_ARGS=(
   "_confirm_duration_s:=0.8"
   "_enroll_x_max_m:=2.6"
   "_enroll_y_abs_max_m:=0.7"
+  "_lateral_fallback_enabled:=true"
+  "_blocked_hold_instead_of_cancel:=true"
   "_min_goal_from_robot_m:=0.65"
 )
 # C4 near-distance steady-stop profile (TASK-029).  All are stage-1 private
