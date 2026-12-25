@@ -46,7 +46,10 @@ LATCHED_STATES = frozenset((BRIDGE_YIELDED, BRIDGE_YIELDED_EXTERNAL_STOP)) | FAU
 STOPPING_OR_FAULT = frozenset((BRIDGE_STOPPING,)) | FAULT_STATES
 # Only these HOLD reasons are explicitly allowed to NOT stop.  DISTANCE_HOLD
 # must stop on its rising edge.  Unknown/missing HOLD reasons fail closed.
-NO_STOP_HOLD_REASONS = frozenset(("WAITING_FOR_ODOM", "ODOM_BRACKET_INVALID", "LOST_PENDING"))
+NO_STOP_HOLD_REASONS = frozenset((
+    "WAITING_FOR_ODOM", "ODOM_BRACKET_INVALID", "LOST_PENDING",
+    "GOAL_TOO_CLOSE_TO_ROBOT",
+))
 DISTANCE_HOLD_REASON = "DISTANCE_HOLD"
 TERMINAL_GOAL_REASONS = frozenset(("COMPLETED", "STOPPED", "SUPERSEDED"))
 STAGE1_FSM_ACTIVE_STATES = frozenset(("GEN_NEW_TRAJ", "REPLAN_TRAJ", "EXEC_TRAJ",
@@ -349,6 +352,10 @@ class Stage2BridgeConfig:
     pending_ack_timeout_ns: int = 1_000_000_000
     stop_cooldown_ns: int = 100_000_000
     stop_retry_interval_ns: int = 50_000_000
+    # TASK-029.1: allow the old own goal's 5 Hz execution_status to drain
+    # after a new own goal is acknowledged.  Strictly time-bounded; after
+    # this grace an old active stamp still fails closed as ambiguous.
+    handoff_grace_s: float = 1.0
     overspeed_mps: float = 0.35
     speed_limit_mps: float = 0.30
     max_vy_limit_mps: float = SAFE_MAX_VY_LIMIT_MPS
@@ -372,6 +379,9 @@ class Stage2BridgeConfig:
                 raise ValueError("invalid %s" % name)
         if type(self.allow_elevated_speed_limit) is not bool:
             raise ValueError("invalid allow_elevated_speed_limit")
+        if (isinstance(self.handoff_grace_s, bool)
+                or not _finite(self.handoff_grace_s) or self.handoff_grace_s < 0.0):
+            raise ValueError("invalid handoff_grace_s")
         speed_cap = (ELEVATED_SPEED_LIMIT_CAP_MPS if self.allow_elevated_speed_limit
                      else SAFE_SPEED_LIMIT_MPS)
         vy_cap = (ELEVATED_MAX_VY_LIMIT_CAP_MPS if self.allow_elevated_speed_limit
@@ -469,6 +479,8 @@ class Stage2BridgeCore:
         self.active_issue_stamp_ns: Optional[int] = None
         self.active_goal_key: Optional[str] = None
         self.previous_active_issue_stamp_ns: Optional[int] = None
+        self.handoff_ack_ns: Optional[int] = None
+        self.active_exec_seen = False
         self.retired_issue_stamps: List[int] = []
         self.own_stop_stamps: List[int] = []
 
@@ -960,6 +972,17 @@ class Stage2BridgeCore:
                 self._yield(now, "FOREIGN_EXEC_STATUS")
                 return
             if active_signal and source == self.active_issue_stamp_ns:
+                self.active_exec_seen = True
+                self.previous_active_issue_stamp_ns = None
+                return
+            if (active_signal and source == self.previous_active_issue_stamp_ns
+                    and not self.active_exec_seen
+                    and self.handoff_ack_ns is not None
+                    and 0 <= now - self.handoff_ack_ns
+                    <= int(round(self.cfg.handoff_grace_s * 1e9))):
+                # Normal handover telemetry: the planner's 5 Hz execution
+                # status may still report the previous own goal for a few
+                # hundred milliseconds after the new goal's context ACK.
                 return
             if active_signal and source != self.active_issue_stamp_ns:
                 # Another own/retired issue is active while this one is still
@@ -1010,6 +1033,8 @@ class Stage2BridgeCore:
                 self.active_issue_stamp_ns = int(source)
                 self.active_goal_key = key
                 self.previous_active_issue_stamp_ns = old
+                self.handoff_ack_ns = now
+                self.active_exec_seen = False
                 self.pending_issue_stamp_ns = None
                 self.pending_since_ns = None
                 self._set_state(BRIDGE_OWNED_ACTIVE, "GOAL_CONTEXT_ACK", now)
@@ -1197,6 +1222,9 @@ class Stage2BridgeCore:
             "active_goal_key": goal_key,
             "pending_issue_stamp_ns": self.pending_issue_stamp_ns,
             "previous_active_issue_stamp_ns": self.previous_active_issue_stamp_ns,
+            "handoff_ack_ns": self.handoff_ack_ns,
+            "active_exec_seen": bool(self.active_exec_seen),
+            "handoff_grace_s": self.cfg.handoff_grace_s,
             "last_issued_stamp_ns": int(self.last_issued_stamp_ns),
             "last_shadow_stamp_ns": self.last_shadow_stamp_ns,
             "pending_shadow_stamp_ns": (None if self.pending_shadow is None
@@ -1320,6 +1348,7 @@ def main() -> None:
             speed_limit_mps=float(rospy.get_param("~speed_limit_mps", SAFE_SPEED_LIMIT_MPS)),
             max_vy_limit_mps=float(rospy.get_param("~max_vy_limit_mps", SAFE_MAX_VY_LIMIT_MPS)),
             overspeed_mps=float(rospy.get_param("~overspeed_mps", SAFE_OVERSPEED_MPS)),
+            handoff_grace_s=float(rospy.get_param("~handoff_grace_s", 1.0)),
             allow_elevated_speed_limit=raw_allow_elevated,
         )
         cfg.validate()

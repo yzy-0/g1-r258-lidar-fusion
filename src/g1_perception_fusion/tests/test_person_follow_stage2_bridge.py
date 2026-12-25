@@ -996,6 +996,89 @@ class PendingShadowTests(unittest.TestCase):
         # rejected immediately as well (covered by the existing guard test).
 
 
+class HandoffGraceTests(unittest.TestCase):
+    """TASK-029.1: old own-goal telemetry during a new goal handover."""
+
+    def _handoff(self):
+        core = make_core(T0)
+        ok1, g1 = issue_goal(core, T0, x=1.0, y=0.5)
+        self.assertTrue(ok1)
+        ack_goal(core, T0 + 10_000_000, g1.issue_stamp_ns, key="key-1")
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+        t = T0 + 1_000_000_000
+        core.on_person_status(t, json.dumps(pstatus(2)))
+        core.on_controller_status(t, json.dumps(ctrl_status()))
+        core.on_execution_status(t, json.dumps(exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="key-1")))
+        ok2, g2 = issue_goal(core, t, x=2.0, y=0.5, stamp_ns=t - 50_000_000)
+        self.assertTrue(ok2, core.last_reject_reason)
+        self.assertEqual(core.previous_active_issue_stamp_ns, g1.issue_stamp_ns)
+        ack_t = t + 3
+        core.on_goal_context(ack_t, json.dumps({
+            "goal_source_stamp_ns": str(g2.issue_stamp_ns), "goal_key": "key-2"}))
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+        self.assertEqual(core.active_issue_stamp_ns, g2.issue_stamp_ns)
+        self.assertEqual(core.previous_active_issue_stamp_ns, g1.issue_stamp_ns)
+        self.assertEqual(core.handoff_ack_ns, ack_t)
+        self.assertFalse(core.active_exec_seen)
+        self.assertEqual(core.pop_outbound_stops(), [])
+        return core, g1, g2, ack_t
+
+    def test_old_own_active_within_grace_does_not_kill_new_goal(self):
+        core, g1, g2, ack_t = self._handoff()
+        for age_ns in (20_000_000, 500_000_000, 1_000_000_000):
+            core.on_execution_status(ack_t + age_ns, json.dumps(exec_status(
+                source=str(g1.issue_stamp_ns), active=True, have_target=True,
+                fsm="EXEC_TRAJ", key="key-1")))
+            self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+            self.assertEqual(core.active_issue_stamp_ns, g2.issue_stamp_ns)
+            self.assertEqual(core.state_reason, "GOAL_CONTEXT_ACK")
+            self.assertFalse(core.active_exec_seen)
+            self.assertEqual(core.pop_outbound_stops(), [])
+            self.assertEqual(core.stop_sent_count, 0)
+
+    def test_old_own_active_after_grace_still_stops(self):
+        core, g1, _g2, ack_t = self._handoff()
+        core.on_execution_status(ack_t + 1_000_000_001, json.dumps(exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="key-1")))
+        self.assertEqual(core.state, pf.BRIDGE_STOPPING)
+        self.assertEqual(core.state_reason, "OWNERSHIP_AMBIGUOUS")
+        self.assertTrue(core.pop_outbound_stops())
+
+    def test_foreign_active_within_grace_still_yields_zero_stop(self):
+        core, _g1, _g2, ack_t = self._handoff()
+        core.on_execution_status(ack_t + 20_000_000, json.dumps(exec_status(
+            source="999999999", active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="external-key")))
+        self.assertEqual(core.state, pf.BRIDGE_YIELDED)
+        self.assertTrue(core.foreign_owner_detected)
+        self.assertEqual(core.pop_outbound_stops(), [])
+
+    def test_old_own_active_after_new_active_seen_still_stops(self):
+        core, g1, g2, ack_t = self._handoff()
+        core.on_execution_status(ack_t + 5_000_000, json.dumps(exec_status(
+            source=str(g2.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="key-2")))
+        self.assertTrue(core.active_exec_seen)
+        self.assertIsNone(core.previous_active_issue_stamp_ns)
+        core.on_execution_status(ack_t + 10_000_000, json.dumps(exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="key-1")))
+        self.assertEqual(core.state, pf.BRIDGE_STOPPING)
+        self.assertEqual(core.state_reason, "OWNERSHIP_AMBIGUOUS")
+        self.assertTrue(core.pop_outbound_stops())
+
+    def test_goal_too_close_hold_is_non_stopping_while_owned(self):
+        core, g = make_owned()
+        core.on_person_status(T0 + 10_000_000, json.dumps(pstatus(
+            2, state="HOLD", reason="GOAL_TOO_CLOSE_TO_ROBOT")))
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+        self.assertEqual(core.active_issue_stamp_ns, g.issue_stamp_ns)
+        self.assertEqual(core.pop_outbound_stops(), [])
+
+
 class ConcurrencyAndSmallTests(unittest.TestCase):
     def test_concurrent_callbacks_under_one_rlock(self):
         core, g = make_owned(T0)

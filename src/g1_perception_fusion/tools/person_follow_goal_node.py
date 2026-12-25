@@ -116,6 +116,10 @@ class PersonFollowConfig:
     goal_offset_m: float = 1.5
     goal_min_displacement_m: float = 1.0
     goal_min_interval_s: float = 1.0
+    # TASK-029.1: optional minimum robot->goal separation.  Default 0.0 keeps
+    # the original phase-1 / S1 baseline exactly unchanged.  The live ctl
+    # passes 0.65 so a rejected too-short first shadow cannot become last_goal.
+    min_goal_from_robot_m: float = 0.0
 
     # Odom interpolation limits.
     odom_history_s: float = 2.0
@@ -163,6 +167,8 @@ class PersonFollowConfig:
             raise ValueError("counterfactual timeout must exceed lost_timeout_s")
         if self.goal_offset_m <= 0.0 or self.min_clearance_m <= 0.0:
             raise ValueError("invalid goal/clearance distance")
+        if not _finite(self.min_goal_from_robot_m) or self.min_goal_from_robot_m < 0.0:
+            raise ValueError("invalid min_goal_from_robot_m")
 
 
 @dataclass(frozen=True)
@@ -816,6 +822,15 @@ class PersonFollowCore:
                 "guard_kind": GUARD_KIND,
             }
 
+        # TASK-029.1: do not emit a shadow that the bridge's unchanged 0.60 m
+        # short-path guard would certainly reject, and never advance last_goal
+        # for such a non-issued target.  Once the person opens the gap this
+        # frame is re-evaluated and the first valid target is emitted normally.
+        if math.hypot(tx - rx, ty - ry) < self.cfg.min_goal_from_robot_m:
+            self._record_outcome("HOLD_GOAL_TOO_CLOSE_TO_ROBOT")
+            self._set_state(HOLD, "GOAL_TOO_CLOSE_TO_ROBOT", now_s)
+            return
+
         yaw = math.atan2(py - ty, px - tx)
         self._set_state(FOLLOWING, "FOLLOWING", now_s)
         self._record_outcome("FOLLOWING")
@@ -956,6 +971,7 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
         goal_offset_m=_get_float_param("~goal_offset_m", 1.5),
         goal_min_displacement_m=_get_float_param("~goal_min_displacement_m", 1.0),
         goal_min_interval_s=_get_float_param("~goal_min_interval_s", 1.0),
+        min_goal_from_robot_m=_get_float_param("~min_goal_from_robot_m", 0.0),
         odom_history_s=_get_float_param("~odom_history_s", 2.0),
         odom_max_nearest_dt_s=_get_float_param("~odom_max_nearest_dt_s", 0.05),
         odom_max_bracket_gap_s=_get_float_param("~odom_max_bracket_gap_s", 0.20),

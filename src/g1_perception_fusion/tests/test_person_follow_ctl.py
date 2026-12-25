@@ -34,11 +34,11 @@ class PersonFollowCtlContractTests(unittest.TestCase):
         self.assertIn("person_follow_goal_node.py", self.text)
         self.assertIn("person_follow_stage2_bridge.py", self.text)
 
-    def test_default_stage1_profile_matches_result_028(self):
+    def test_default_stage1_profile_has_min_goal_guard_and_spacing(self):
         for item in (
             '"_goal_offset_m:=1.2"', '"_hold_max_m:=1.4"',
-            '"_goal_min_displacement_m:=0.5"', '"_status_period_s:=0.05"',
-            '"_lost_timeout_s:=0.45"',
+            '"_goal_min_displacement_m:=0.8"', '"_status_period_s:=0.05"',
+            '"_lost_timeout_s:=0.45"', '"_min_goal_from_robot_m:=0.65"',
         ):
             self.assertIn(item, self.text)
         self.assertIn("DEFAULT_STAGE1_ARGS=(", self.text)

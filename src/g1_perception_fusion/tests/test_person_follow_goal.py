@@ -542,6 +542,39 @@ class GoalThrottleAndFallbackTests(unittest.TestCase):
         self.assertEqual(status["dry_run"], True)
         self.assertIn("hypothetical", status["would_be_supersede_note"])
 
+    def test_min_goal_from_robot_holds_without_polluting_last_goal(self):
+        # TASK-029.1: at d=1.65 m (offset 1.2 -> target 0.45 m from robot)
+        # stage1 must not emit a doomed short-path shadow and must not advance
+        # last_goal; as soon as d reaches 1.95 m it emits the first valid goal.
+        sim = Sim(goal_offset_m=1.2, min_goal_from_robot_m=0.65)
+        t = enroll(sim, x=1.65)
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "GOAL_TOO_CLOSE_TO_ROBOT")
+        self.assertEqual(sim.core.would_be_goal_count, 0)
+        self.assertIsNone(sim.core.last_goal)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+
+        sim.feed(round(t + 0.05, 6), [obs(1, 1.95, 0.0)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        goals = sim.core.pop_shadow_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertAlmostEqual(goals[0].x_m, 0.75, places=6)
+
+    def test_min_goal_from_robot_boundary_is_inclusive_and_default_unchanged(self):
+        # 1.85 - 1.2 = 0.65 exactly: threshold is "<", so it is allowed.
+        sim = Sim(goal_offset_m=1.2, min_goal_from_robot_m=0.65)
+        enroll(sim, x=1.85)
+        self.assertEqual(sim.core.would_be_goal_count, 1)
+        self.assertAlmostEqual(sim.core.pop_shadow_goals()[0].x_m, 0.65, places=6)
+        # Default 0.0 keeps the historical phase-1 baseline (goal at 1.65-1.5).
+        base = Sim(goal_offset_m=1.2)
+        enroll(base, x=1.65)
+        self.assertEqual(base.core.would_be_goal_count, 1)
+        with self.assertRaises(ValueError):
+            pf.PersonFollowConfig(enabled=True, dry_run=True,
+                                  min_goal_from_robot_m=-0.01).validate()
+
 
 class HardeningTests(unittest.TestCase):
     """TASK-026.1: lock, odom reason split, map jitter, backoff and CPU paths."""
