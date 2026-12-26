@@ -918,6 +918,146 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(sim.core.state, pf.FOLLOWING)
         self.assertEqual(len(sim.core.pop_shadow_goals()), 1)
 
+    def test_trail_disabled_by_default_preserves_line_mode(self):
+        sim = Sim()
+        enroll(sim)
+        status = sim.core.status_dict(101.1)
+        self.assertFalse(status["trail_following_enabled"])
+        self.assertEqual(status["trail_point_count"], 0)
+        self.assertEqual(status["goal_selection_mode"], "line")
+
+    def test_trail_l_shape_corner_avoids_inner_chair_and_aligns_tangent(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            fallback_min_person_distance_m=0.9, goal_min_displacement_m=0.4,
+            goal_min_interval_s=0.1, min_goal_from_robot_m=0.65,
+            trail_following_enabled=True, blocked_hold_instead_of_cancel=True,
+        )
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        # Chair sits squarely in the inner corner between robot (0,0) and
+        # the person's final position (2.4, 1.4).
+        inner_chair = [(1.4, 0.7), (1.5, 0.8), (1.6, 0.9)]
+        # Walk an L-shape around the chair: (1.8,0) -> (2.4,0) -> (2.4,1.4)
+        waypoints = [
+            (1.95, 0.0), (2.10, 0.0), (2.25, 0.0), (2.40, 0.0),
+            (2.40, 0.20), (2.40, 0.40), (2.40, 0.60), (2.40, 0.80),
+            (2.40, 1.00), (2.40, 1.20), (2.40, 1.40),
+        ]
+        t = 101.2
+        for x, y in waypoints:
+            sim.feed(t, [obs(1, x, y)], map_points=inner_chair)
+            t += 0.2
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.goal_selection_mode, "trail")
+        goals = sim.core.pop_shadow_goals()
+        self.assertGreaterEqual(len(goals), 1)
+        last = goals[-1]
+        # Backtracking 1.0 m from (2.4, 1.4) along the L-trail lands at (2.4, 0.4)
+        # with tangent pointing +Y (+pi/2), cleanly clear of the inner chair.
+        self.assertAlmostEqual(last.x_m, 2.4, delta=0.05)
+        self.assertAlmostEqual(last.y_m, 0.4, delta=0.05)
+        self.assertAlmostEqual(last.yaw_rad, math.pi / 2.0, delta=0.15)
+        status = sim.core.status_dict(t)
+        self.assertGreaterEqual(status["trail_point_count"], 5)
+        self.assertGreaterEqual(len(status["trail_polyline_xy"]), 5)
+
+    def test_trail_flyer_gate_blocks_single_spike_and_confirms_two_frames(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            trail_following_enabled=True,
+        )
+        enroll(sim)
+        # Advance smoothly to (2.0, 0.0).
+        sim.feed(101.3, [obs(1, 2.0, 0.0)])
+        tail_before = sim.core._trail[-1]
+        self.assertAlmostEqual(tail_before.x_m, 2.0, places=3)
+
+        # Single-frame depth spike (+1.2 m jump to 3.2 m) must be rejected.
+        sim.feed(101.4, [obs(1, 3.2, 0.0)])
+        self.assertEqual(sim.core.trail_flyer_reject_count, 1)
+        self.assertAlmostEqual(sim.core._trail[-1].x_m, 2.0, places=3)
+
+        # Normal reading next frame clears suspect without corrupting trail.
+        sim.feed(101.6, [obs(1, 2.15, 0.0)])
+        self.assertAlmostEqual(sim.core._trail[-1].x_m, 2.15, places=3)
+
+        # Two consecutive frames at a real fast relocation confirm entry.
+        sim.feed(101.8, [obs(1, 3.0, 0.0)])
+        self.assertEqual(sim.core.trail_flyer_reject_count, 2)
+        self.assertAlmostEqual(sim.core._trail[-1].x_m, 2.15, places=3)
+        sim.feed(101.9, [obs(1, 3.05, 0.0)])
+        self.assertAlmostEqual(sim.core._trail[-1].x_m, 3.05, places=3)
+
+    def test_trail_resets_on_odom_relocalization_jump(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            trail_following_enabled=True,
+        )
+        enroll(sim)
+        sim.feed(101.2, [obs(1, 2.2, 0.0)])
+        sim.feed(101.4, [obs(1, 2.4, 0.0)])
+        self.assertGreaterEqual(len(sim.core._trail), 3)
+        # Simulate a > 0.15 m relocalization odom jump within 0.2 s.
+        sim.add_odom_to(101.6, x=0.5, y=0.0)
+        sim.core.on_map_cloud(101.6, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 2.0, 0.0)], "base_link", 101.6, 101.6)
+        self.assertEqual(sim.core.trail_odom_reset_count, 1)
+        self.assertEqual(len(sim.core._trail), 1)
+        self.assertAlmostEqual(sim.core._trail[0].x_m, 2.5, places=3)
+
+    def test_trail_loop_pruning_and_no_cross_person_and_distance_priority(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            trail_following_enabled=True,
+        )
+        enroll(sim)
+        # Walk out from 2.0 -> 2.8 m, then walk straight back to 1.9 m.
+        t = 101.2
+        for x in (2.2, 2.4, 2.6, 2.8, 2.5, 2.2, 1.9):
+            sim.feed(t, [obs(1, x, 0.0)])
+            t += 0.3
+        self.assertGreaterEqual(sim.core.trail_loop_prune_count, 1)
+        # Every remaining trail point must have x <= 2.1 (pruned the 2.2..2.8 loop).
+        self.assertLessEqual(max(p.x_m for p in sim.core._trail), 2.1)
+
+        # Safety distance priority: d <= hold_max_m triggers DISTANCE_HOLD first.
+        sim.feed(t + 0.2, [obs(1, 1.15, 0.0)])
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "DISTANCE_HOLD")
+
+        # Direct unit check of the no-cross-person segment helper.
+        self.assertTrue(pf._segment_point_distance(0.0, 0.0, 2.0, 0.0, 1.2, 0.1) < 0.8)
+        self.assertFalse(pf._segment_point_distance(0.0, 0.0, 1.0, 0.0, 2.0, 0.0) < 0.8)
+
+    def test_trail_blocked_falls_back_along_trail_or_holds_target_blocked(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            fallback_min_person_distance_m=0.9, min_goal_from_robot_m=0.65,
+            trail_following_enabled=True, lateral_fallback_enabled=True,
+            blocked_hold_instead_of_cancel=True,
+        )
+        enroll(sim, x=1.6)
+        sim.core.pop_shadow_goals()
+        t = 101.2
+        for x in (1.8, 2.0, 2.2, 2.4, 2.6, 2.8, 3.0, 3.2):
+            sim.feed(t, [obs(1, x, 0.0)])
+            t += 0.3
+        # Place a newly moved obstacle right on the 1.0 m trail spot (2.2, 0.0).
+        # Trail fallback steps back along the trail (1.6..2.2) to ~1.92 m.
+        sim.feed(t + 0.3, [obs(1, 3.2, 0.0)], map_points=[(2.2, 0.0)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.goal_selection_mode, "trail_fallback")
+        self.assertGreaterEqual(sim.core.map_clearance_m, sim.cfg.min_clearance_m)
+        self.assertLess(sim.core.blocked_backoff["fallback_x"], 2.0)
+
+        # If obstacles saturate both trail and surrounding arc, enter non-latched HOLD.
+        wall = [(x * 0.1, y * 0.1) for x in range(5, 36, 2) for y in range(-15, 16, 2)]
+        sim.feed(t + 0.6, [obs(1, 3.2, 0.0)], map_points=wall)
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "TARGET_BLOCKED")
+        self.assertEqual(sim.core.locked_id, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

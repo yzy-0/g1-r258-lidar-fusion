@@ -43,7 +43,8 @@ class PersonFollowCtlContractTests(unittest.TestCase):
             '"_auto_rearm_after_lost:=true"', '"_auto_rearm_delay_s:=0.5"',
             '"_confirm_duration_s:=0.8"', '"_enroll_x_max_m:=2.6"',
             '"_enroll_y_abs_max_m:=0.7"', '"_lateral_fallback_enabled:=true"',
-            '"_blocked_hold_instead_of_cancel:=true"', '"_min_goal_from_robot_m:=0.65"',
+            '"_blocked_hold_instead_of_cancel:=true"', '"_trail_following_enabled:=true"',
+            '"_min_goal_from_robot_m:=0.65"',
         ):
             self.assertIn(item, self.text)
         self.assertIn("DEFAULT_STAGE1_ARGS=(", self.text)

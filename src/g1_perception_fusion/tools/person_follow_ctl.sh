@@ -56,6 +56,7 @@ DEFAULT_STAGE1_ARGS=(
   "_enroll_y_abs_max_m:=0.7"
   "_lateral_fallback_enabled:=true"
   "_blocked_hold_instead_of_cancel:=true"
+  "_trail_following_enabled:=true"
   "_min_goal_from_robot_m:=0.65"
 )
 # C4 near-distance steady-stop profile (TASK-029).  All are stage-1 private
@@ -680,7 +681,7 @@ Usage:
   person_follow_ctl.sh status
   person_follow_ctl.sh stop
 
-Default stage1 profile: _too_close_m=0.8 _hold_max_m=1.2 _goal_offset_m=1.0 _goal_min_displacement_m=0.6 _lost_timeout_s=1.5 _auto_rearm_after_lost=true _min_goal_from_robot_m=0.65
+Default stage1 profile: _too_close_m=0.8 _hold_max_m=1.2 _goal_offset_m=1.0 _goal_min_displacement_m=0.6 _lost_timeout_s=1.5 _auto_rearm_after_lost=true _trail_following_enabled=true _min_goal_from_robot_m=0.65
 C4 profile: _too_close_m=0.35 _hold_max_m=0.75 _goal_offset_m=0.55 _fallback_min_person_distance_m=0.50 _goal_min_displacement_m=0.50 _status_period_s=0.05 _lost_timeout_s=0.45
 start-live requires --confirm-real-motion; it creates the session token and auto-arms exactly once after bridge readiness.
 --with-perception starts the R258 camera nodelet and chest-fusion launch only when no perception nodes exist; pre-existing perception is left unowned and untouched. stop signals only PIDs recorded by this script.
