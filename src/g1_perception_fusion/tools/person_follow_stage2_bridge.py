@@ -389,7 +389,7 @@ class Stage2BridgeConfig:
             raise ValueError("invalid corner_coasting_enabled")
         if (isinstance(self.corner_coast_watchdog_s, bool)
                 or not _finite(self.corner_coast_watchdog_s)
-                or self.corner_coast_watchdog_s <= 0.0):
+                or not (0.5 <= self.corner_coast_watchdog_s <= 2.6)):
             raise ValueError("invalid corner_coast_watchdog_s")
         if (isinstance(self.handoff_grace_s, bool)
                 or not _finite(self.handoff_grace_s) or self.handoff_grace_s < 0.0):
@@ -672,7 +672,8 @@ class Stage2BridgeCore:
             return True
         if (st == "COASTING_CORNER"
                 and self.cfg.corner_coasting_enabled is True
-                and self.state == BRIDGE_OWNED_ACTIVE):
+                and self.state == BRIDGE_OWNED_ACTIVE
+                and self._can_send_hot_update()):
             if self._coast_started_mono is None:
                 return True
             return (float(self._monotonic_fn()) - self._coast_started_mono) <= self.cfg.corner_coast_watchdog_s
@@ -775,7 +776,16 @@ class Stage2BridgeCore:
         if not self.speed_guard_ok:
             reasons.append("SPEED_GUARD_NOT_OK")
         if not self._valid_following_status(now_ns):
-            reasons.append("PERSON_STATUS_NOT_FOLLOWING")
+            p = self.person_status or {}
+            if p.get("state") == "COASTING_CORNER":
+                if self.state != BRIDGE_OWNED_ACTIVE:
+                    reasons.append("COASTING_CORNER_REQUIRES_OWNED_ACTIVE")
+                elif not self._can_send_hot_update():
+                    reasons.append("COAST_HOT_UPDATE_DISCONNECTED")
+                else:
+                    reasons.append("CORNER_COAST_WATCHDOG_TIMEOUT")
+            else:
+                reasons.append("PERSON_STATUS_NOT_FOLLOWING")
         if not self._nav_streams_fresh(now_ns):
             reasons.append("NAV_STATUS_STALE")
         else:
@@ -899,7 +909,7 @@ class Stage2BridgeCore:
         seq_increased = (isinstance(seq, int) and not isinstance(seq, bool)
                          and (baseline is None or seq > baseline))
         invalidating = (
-            state in ("IDLE", "ARMED")
+            state in ("IDLE", "ARMED", "COASTING_CORNER")
             or (isinstance(state, str) and state.startswith("CANCEL_"))
             or (state == "HOLD" and reason == DISTANCE_HOLD_REASON)
         )
@@ -1002,13 +1012,24 @@ class Stage2BridgeCore:
         st = p["state"]
         reason = p["state_reason"]
         seq = p["state_seq"]
-        if st != "COASTING_CORNER":
-            self._coast_started_mono = None
+        # P0-4: ALWAYS check coast watchdog deadline BEFORE clearing clock on any
+        # state transition (a late FOLLOWING or HOLD after 2.6 s cannot erase timeout!).
+        if (self.cfg.corner_coasting_enabled is True
+                and self._coast_started_mono is not None
+                and (float(self._monotonic_fn()) - self._coast_started_mono) > self.cfg.corner_coast_watchdog_s):
+            self._trigger_stop(now, "CORNER_COAST_WATCHDOG_TIMEOUT")
+            return
         if st == "FOLLOWING":
             if not (p["enabled"] is True and p["dry_run"] is True and p["locked_id"] is not None):
                 self._trigger_stop(now, "FOLLOWING_STATUS_INVALID")
+                return
+            self._coast_started_mono = None
             return
         if st == "COASTING_CORNER" and self.cfg.corner_coasting_enabled is True:
+            # P1-1: COASTING_CORNER strictly requires OWNED_ACTIVE + hot-update channel.
+            if self.state != BRIDGE_OWNED_ACTIVE or not self._can_send_hot_update():
+                self._trigger_stop(now, "COAST_HOT_UPDATE_DISCONNECTED")
+                return
             if not (p["enabled"] is True and p["dry_run"] is True and p["locked_id"] is not None):
                 self._trigger_stop(now, "COASTING_STATUS_INVALID")
                 return

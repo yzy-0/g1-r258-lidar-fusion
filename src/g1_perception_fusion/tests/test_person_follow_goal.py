@@ -40,12 +40,21 @@ class Sim:
         self.core = pf.PersonFollowCore(self.cfg)
         self.core.on_command("arm", t0 - 0.2)
         self._odom_next = t0 - 0.5
+        self._rx = 0.0
+        self._ry = 0.0
+        self._ryaw = 0.0
         self.t = t0 - 0.5
 
-    def add_odom_to(self, t, x=0.0, y=0.0, yaw=0.0):
+    def add_odom_to(self, t, x=None, y=None, yaw=None):
+        if x is not None:
+            self._rx = float(x)
+        if y is not None:
+            self._ry = float(y)
+        if yaw is not None:
+            self._ryaw = float(yaw)
         # Include one sample after t as well so that stamp t is bracketed.
         while self._odom_next <= t + 0.025:
-            self.core.on_odom(pf.OdomSample.from_xy_yaw(self._odom_next, x, y, yaw))
+            self.core.on_odom(pf.OdomSample.from_xy_yaw(self._odom_next, self._rx, self._ry, self._ryaw))
             self._odom_next += 0.02
 
     def feed(self, t, people, map_points=None, update_map=True):
@@ -1192,20 +1201,28 @@ class HardeningTests(unittest.TestCase):
 class CornerCoastingTests(unittest.TestCase):
     """TASK-032 (PROP-005 Stage C): bounded corner coasting & anti-oncoming re-capture."""
 
-    def _walk_corner_trail(self, *, spatial_reacq=False, corner_enabled=True):
+    def _walk_corner_trail(self, *, spatial_reacq=False, corner_enabled=True, max_dist_m=1.4):
         sim = Sim(
             too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
             goal_min_displacement_m=0.25, goal_min_interval_s=0.1,
             lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
             trail_following_enabled=True,
             corner_coasting_enabled=corner_enabled,
+            corner_coast_max_dist_m=max_dist_m,
             coast_spatial_reacquire_enabled=spatial_reacq,
         )
         enroll(sim, x=1.5)
-        # Walk forward along +X, then turn left (+Y) until bearing > 25 deg.
+        # Robot advances to (0.8, 0.0) as person walks forward & turns left (+Y),
+        # leaving real frozen trail points within 1.4 m ahead of the robot.
         t = 101.2
-        for px, py in ((1.6, 0.0), (1.8, 0.1), (1.9, 0.35), (1.9, 0.70), (1.9, 1.05), (1.9, 1.35)):
-            sim.feed(t, [obs(1, px, py)])
+        steps = [
+            (0.15, 1.6, 0.0), (0.30, 1.8, 0.1), (0.45, 1.9, 0.35),
+            (0.60, 1.9, 0.70), (0.75, 1.9, 1.05), (0.80, 1.9, 1.35),
+        ]
+        for rx, px, py in steps:
+            sim.add_odom_to(t, x=rx, y=0.0)
+            sim.core.on_map_cloud(t, "map", FAR_MAP)
+            sim.core.on_tracks([obs(1, px - rx, py)], "base_link", t, t)
             t += 0.20
         sim.core.pop_shadow_goals()
         return sim, t
@@ -1262,14 +1279,17 @@ class CornerCoastingTests(unittest.TestCase):
         self.assertEqual(sim.core.state_reason, "CORNER_COAST_TIMEOUT")
 
     def test_coast_max_distance_cancels_lost(self):
-        sim, t = self._walk_corner_trail(corner_enabled=True)
+        sim, t = self._walk_corner_trail(corner_enabled=True, max_dist_m=1.0)
         sim.feed(t, [])
         sim.feed(t + 0.26, [])
         self.assertEqual(sim.core.state, pf.COASTING_CORNER)
-        # Advance robot > 1.4 m from coast start (0,0) -> hard CANCEL_LOST(CORNER_COAST_MAX_DIST).
-        sim.add_odom_to(t + 0.45, x=1.45, y=0.0)
-        sim.core.on_map_cloud(t + 0.45, "map", FAR_MAP)
-        sim.core.on_tracks([], "base_link", t + 0.45, t + 0.45)
+        # Advance robot > 1.0 m via odom alone (even with no camera frames arriving)
+        # -> hard CANCEL_LOST(CORNER_COAST_MAX_DIST) from odom/budget watchdog.
+        for i in range(1, 22):
+            dt = 0.26 + i * 0.06
+            sim.add_odom_to(t + dt, x=0.8 + i * 0.06, y=0.0)
+            if sim.core.state == pf.CANCEL_LOST:
+                break
         self.assertEqual(sim.core.state, pf.CANCEL_LOST)
         self.assertEqual(sim.core.state_reason, "CORNER_COAST_MAX_DIST")
 
@@ -1279,42 +1299,176 @@ class CornerCoastingTests(unittest.TestCase):
         sim.feed(t + 0.26, [])
         self.assertEqual(sim.core.state, pf.COASTING_CORNER)
         # Original locked_id=1 reappears -> immediately resumes FOLLOWING.
-        sim.feed(t + 0.45, [obs(1, 1.9, 1.4)])
+        sim.feed(t + 0.45, [obs(1, 1.1, 1.4)])
         self.assertEqual(sim.core.state, pf.FOLLOWING)
         self.assertEqual(sim.core.corner_recapture_same_id_count, 1)
 
     def test_cross_id_recapture_rejects_oncoming_passerby_and_ambiguity_but_accepts_same_dir(self):
-        # 1) Oncoming passerby walking toward robot opposite to trail tail (+Y) is REJECTED!
+        # 1) Oncoming passerby walking toward robot opposite to trail tail (+Y) is REJECTED
+        #    AND blacklisted for the rest of the coast window even if they slow down!
         sim, t = self._walk_corner_trail(spatial_reacq=True)
         sim.feed(t, [])
         sim.feed(t + 0.26, [])
         self.assertEqual(sim.core.state, pf.COASTING_CORNER)
-        # Trail tail is (1.9, 1.35) with tangent ~+Y. Passerby ID=99 walks toward robot
-        # from (1.9, 1.55) -> (1.6, 1.35) -> (1.3, 1.15) (toward robot > 0.35 m/s & -Y!).
-        sim.feed(t + 0.40, [obs(99, 1.9, 1.55)])
-        sim.feed(t + 0.50, [obs(99, 1.6, 1.35)])
-        sim.feed(t + 0.60, [obs(99, 1.3, 1.15)])
+        # Robot is at (0.8, 0.0); trail tail is (1.9, 1.35) with tangent ~+Y.
+        sim.feed(t + 0.40, [obs(99, 1.1, 1.55)])
+        sim.feed(t + 0.50, [obs(99, 0.8, 1.35)])
+        sim.feed(t + 0.60, [obs(99, 0.5, 1.15)])
         self.assertEqual(sim.core.state, pf.COASTING_CORNER)
         self.assertEqual(sim.core.locked_id, 1)
         self.assertGreaterEqual(sim.core.corner_oncoming_reject_count, 1)
         self.assertEqual(sim.core.corner_recapture_cross_id_count, 0)
+        # Same oncoming ID=99 slows down -> STILL rejected (blacklisted)!
+        for dt, bx, by in ((0.70, 1.1, 1.35), (0.80, 1.1, 1.40), (0.90, 1.1, 1.45)):
+            sim.feed(t + dt, [obs(99, bx, by)])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        self.assertEqual(sim.core.locked_id, 1)
 
-        # 2) Two people near corner exit -> immediate CANCEL_AMBIGUOUS!
-        sim.feed(t + 0.70, [obs(99, 1.8, 1.3), obs(100, 2.0, 1.4)])
+        # 2) Two people in view -> immediate CANCEL_AMBIGUOUS!
+        sim.feed(t + 1.00, [obs(99, 1.0, 1.3), obs(100, 1.2, 1.4)])
         self.assertEqual(sim.core.state, pf.CANCEL_AMBIGUOUS)
         self.assertEqual(sim.core.state_reason, "CORNER_COAST_AMBIGUOUS")
 
-        # 3) Exclusive single person continuing in same (+Y) direction for 3 frames -> RECAPTURED!
-        sim2, t2 = self._walk_corner_trail(spatial_reacq=True)
+        # 3) Empty gap frame resets confirmation streak (P1-2); duplicate stamp ignored.
+        sim_gap, tg = self._walk_corner_trail(spatial_reacq=True)
+        sim_gap.feed(tg, [])
+        sim_gap.feed(tg + 0.26, [])
+        sim_gap.feed(tg + 0.40, [obs(88, 1.1, 1.40)])
+        sim_gap.feed(tg + 0.50, [])  # empty frame MUST break streak!
+        sim_gap.feed(tg + 0.60, [obs(88, 1.1, 1.50)])
+        sim_gap.feed(tg + 0.70, [obs(88, 1.1, 1.60)])
+        self.assertEqual(sim_gap.core.state, pf.COASTING_CORNER)
+        self.assertEqual(sim_gap.core.locked_id, 1)
+        # Third consecutive frame (0.60, 0.70, 0.80, span 0.20 s) succeeds!
+        sim_gap.feed(tg + 0.80, [obs(88, 1.1, 1.70)])
+        self.assertEqual(sim_gap.core.state, pf.FOLLOWING)
+        self.assertEqual(sim_gap.core.locked_id, 88)
+        self.assertEqual(sim_gap.core.corner_recapture_cross_id_count, 1)
+
+    def test_task032_1_p0_counterexamples_all_closed(self):
+        # P0-1: Entry force-emits bounded coast target even under 0.60 m / 1.0 s throttle.
+        sim1 = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.60, goal_min_interval_s=1.0,
+            min_goal_from_robot_m=0.65, lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            trail_following_enabled=True, corner_coasting_enabled=True,
+        )
+        enroll(sim1, x=1.5)
+        t = 101.2
+        for rx, px, py in ((0.2, 1.7, 0.0), (0.4, 1.9, 0.2), (0.6, 2.0, 0.6), (0.8, 2.0, 1.0)):
+            sim1.add_odom_to(t, x=rx, y=0.0)
+            sim1.core.on_map_cloud(t, "map", FAR_MAP)
+            sim1.core.on_tracks([obs(1, px - rx, py)], "base_link", t, t)
+            t += 0.2
+        sim1.core.pop_shadow_goals()
+        sim1.feed(t, [])
+        sim1.feed(t + 0.26, [])
+        self.assertEqual(sim1.core.state, pf.COASTING_CORNER)
+        self.assertEqual(len(sim1.core.pop_shadow_goals()), 1)
+
+        # P0-2: All frozen trail points blocked -> MUST NOT synthesize outside target!
+        sim2, t2 = self._walk_corner_trail(corner_enabled=True)
         sim2.feed(t2, [])
         sim2.feed(t2 + 0.26, [])
         self.assertEqual(sim2.core.state, pf.COASTING_CORNER)
-        sim2.feed(t2 + 0.40, [obs(88, 1.9, 1.40)])
-        sim2.feed(t2 + 0.50, [obs(88, 1.9, 1.50)])
-        sim2.feed(t2 + 0.60, [obs(88, 1.9, 1.60)])
-        self.assertEqual(sim2.core.state, pf.FOLLOWING)
-        self.assertEqual(sim2.core.locked_id, 88)
-        self.assertEqual(sim2.core.corner_recapture_cross_id_count, 1)
+        blocked_trail = [(p.x_m, p.y_m) for p in sim2.core._coast_trail]
+        sim2.feed(t2 + 0.36, [], map_points=blocked_trail)
+        self.assertEqual(sim2.core.state, pf.CANCEL_LOST)
+        self.assertEqual(sim2.core.state_reason, "CORNER_COAST_TRAIL_EXHAUSTED")
+
+        # P0-3: Late same-ID at +2.51 s (> 2.5 s) MUST CANCEL_LOST, NEVER recapture!
+        sim3, t3 = self._walk_corner_trail(corner_enabled=True)
+        sim3.feed(t3, [])
+        sim3.feed(t3 + 0.26, [])
+        for i in range(1, 22):
+            dt = 0.30 + i * 0.10
+            sim3.feed(t3 + dt, [])
+            sim3.tick(t3 + dt)
+        sim3.feed(t3 + 2.51, [obs(1, 1.1, 1.4)])
+        self.assertEqual(sim3.core.state, pf.CANCEL_LOST)
+        self.assertEqual(sim3.core.corner_recapture_same_id_count, 0)
+
+        # P0-3: Rejected center spike cannot poison _last_target_body_xy to fake edge exit.
+        sim4 = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            trail_following_enabled=True, corner_coasting_enabled=True,
+        )
+        enroll(sim4, x=1.6)
+        t4 = 101.2
+        for x in (1.7, 1.8, 1.9):
+            sim4.feed(t4, [obs(1, x, 0.0)])
+            t4 += 0.2
+        sim4.feed(t4, [obs(1, 1.9, 1.25)])  # rejected depth spike
+        self.assertGreaterEqual(sim4.core.trail_flyer_reject_count, 1)
+        sim4.feed(t4 + 0.10, [])
+        sim4.feed(t4 + 0.40, [])
+        self.assertNotEqual(sim4.core.state, pf.COASTING_CORNER)
+
+        # P1-4: Weakened budgets rejected by validate().
+        with self.assertRaises(ValueError):
+            pf.PersonFollowConfig(enabled=True, dry_run=True, corner_coast_max_duration_s=10.0).validate()
+        with self.assertRaises(ValueError):
+            pf.PersonFollowConfig(enabled=True, dry_run=True, corner_coast_max_dist_m=10.0).validate()
+        with self.assertRaises(ValueError):
+            pf.PersonFollowConfig(enabled=True, dry_run=True, coast_reacquire_confirm_frames=2).validate()
+
+        # P1-6: Bad frame while CANCEL_LOST does not raise NameError.
+        sim3.core.on_tracks([], "wrong_frame", t3 + 2.6, t3 + 2.6)
+        self.assertEqual(sim3.core.state, pf.CANCEL_LOST)
+
+    def test_p1_5_mixed_leg_chair_wall_and_coast_segment_obstacles(self):
+        # Mixed scene: live LiDAR returns on the person's own legs MUST allow trail
+        # entry (trail_entry_min_clearance_m=0.0), while a chair leg near the target
+        # point forces clearance backoff/hold, a wall-pulled depth spike is rejected
+        # without poisoning line mode, and an obstacle appearing on the connecting
+        # segment during corner coasting blocks that coast target.
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.2, goal_min_interval_s=0.1,
+            min_clearance_m=0.25, lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            trail_following_enabled=True, corner_coasting_enabled=True,
+        )
+        enroll(sim, x=1.5)
+        t = 101.2
+        # Chair leg at (1.9, 0.20) sits right on an intermediate trail point;
+        # person's own leg points sit at (px, py) on every frame.
+        chair_leg = (1.9, 0.20)
+        steps = [
+            (0.15, 1.6, 0.0), (0.30, 1.8, 0.05), (0.45, 1.9, 0.20),
+            (0.60, 1.9, 0.55), (0.75, 1.9, 0.90), (0.80, 1.9, 1.25),
+        ]
+        for rx, px, py in steps:
+            cloud = list(FAR_MAP) + [(px, py), (px + 0.04, py - 0.04), chair_leg]
+            sim.add_odom_to(t, x=rx, y=0.0)
+            sim.core.on_map_cloud(t, "map", cloud)
+            sim.core.on_tracks([obs(1, px - rx, py)], "base_link", t, t)
+            t += 0.20
+        # Own-leg points did NOT starve the trail!
+        self.assertGreaterEqual(len(sim.core._trail), 4)
+        # All emitted goals stayed >= min_clearance_m (0.25 m) away from chair_leg!
+        for g in sim.core.pop_shadow_goals():
+            self.assertGreaterEqual(math.hypot(g.x_m - chair_leg[0], g.y_m - chair_leg[1]), 0.25 - 1e-6)
+
+        # Single-frame wall-pulled depth spike rejected without emitting a goal.
+        sim.core.on_map_cloud(t, "map", list(FAR_MAP) + [chair_leg, (3.2, 2.5)])
+        sim.add_odom_to(t, x=0.80, y=0.0)
+        sim.core.on_tracks([obs(1, 2.4, 2.5)], "base_link", t, t)
+        self.assertGreaterEqual(sim.core.trail_flyer_reject_count, 1)
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+
+        # Enter corner coasting, then place a newly appearing obstacle right on the
+        # straight connecting segment from robot (0.8, 0.0) to (1.6, 0.0) -> must
+        # block selecting trail targets beyond it (or cancel if no clear target left).
+        t += 0.20
+        sim.feed(t, [], map_points=list(FAR_MAP) + [chair_leg])
+        sim.feed(t + 0.26, [], map_points=list(FAR_MAP) + [chair_leg])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        # Put a barrier across x = 1.20 blocking ALL segments from (0.80, 0.0) to x >= 1.6.
+        barrier = [(1.20, y * 0.15) for y in range(-2, 10)]
+        sim.feed(t + 0.36, [], map_points=barrier)
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        self.assertEqual(sim.core.state_reason, "CORNER_COAST_TRAIL_EXHAUSTED")
 
 
 if __name__ == "__main__":

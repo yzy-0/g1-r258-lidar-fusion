@@ -1469,11 +1469,64 @@ class CornerCoastingBridgeTests(unittest.TestCase):
         ok, g = issue_goal(core, T0 + 30_000_000, x=1.5, y=0.0)
         self.assertFalse(ok)
         self.assertIsNone(g)
+        self.assertIsNone(core.pending_shadow)
+        self.assertEqual(core.last_reject_reason, "COASTING_CORNER_REQUIRES_OWNED_ACTIVE")
+        # Even if FOLLOWING arrives 50 ms later with no new shadow, old shadow never revives!
+        core.on_person_status(T0 + 80_000_000, json.dumps(pstatus(3, state="FOLLOWING")))
         self.assertEqual(core.issued_goal_count, 0)
-        self.assertEqual(core.pending_shadow_reason, "PERSON_STATUS_NOT_FOLLOWING")
-        core.tick(T0 + 300_000_000)
-        self.assertEqual(core.last_reject_reason, "PERSON_STATUS_NOT_FOLLOWING")
-        self.assertEqual(core.issued_goal_count, 0)
+        self.assertEqual(core.pop_outbound_goals(), [])
+
+    def test_task032_1_bridge_p0_4_and_p1_1_counterexamples_closed(self):
+        # P0-4: After 2.65 s deadline, receiving HOLD/LOST_PENDING or FOLLOWING MUST STOP!
+        for next_state, next_reason in (("HOLD", "LOST_PENDING"), ("FOLLOWING", "FOLLOWING")):
+            core, _g, mono = self._make_coast_owned(enabled=True, hot_enabled=True)
+            t1 = T0 + 100_000_000
+            mono[0] = 501.0
+            core.on_person_status(t1, json.dumps(pstatus(
+                2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+            mono[0] = 503.65
+            core.on_person_status(t1 + 100_000_000, json.dumps(pstatus(
+                3, state=next_state, reason=next_reason, locked_id=7)))
+            self.assertEqual(core.state, pf.BRIDGE_STOPPING)
+            self.assertEqual(core.state_reason, "CORNER_COAST_WATCHDOG_TIMEOUT")
+            self.assertTrue(core.pop_outbound_stops())
+
+        # P1-1: Hot-update disconnect during COASTING_CORNER MUST NOT fall back to /move_base_simple/goal!
+        core2, _g2, mono2 = self._make_coast_owned(enabled=True, hot_enabled=True)
+        t2 = T0 + 100_000_000
+        mono2[0] = 501.0
+        core2.on_person_status(t2, json.dumps(pstatus(
+            2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        core2.set_transport_ready(True, True, False)  # hot-update disconnected
+        ok = core2.on_goal_shadow(t2 + 20_000_000, shadow(t2 + 20_000_000, x=2.0, y=0.5))
+        self.assertFalse(ok)
+        self.assertEqual(core2.last_reject_reason, "COAST_HOT_UPDATE_DISCONNECTED")
+        self.assertEqual(core2.pop_outbound_goals(), [])
+        self.assertEqual(core2.pop_outbound_hot_updates(), [])
+        # Next COASTING_CORNER status while disconnected triggers immediate stop.
+        core2.on_person_status(t2 + 40_000_000, json.dumps(pstatus(
+            3, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        self.assertEqual(core2.state, pf.BRIDGE_STOPPING)
+        self.assertEqual(core2.state_reason, "COAST_HOT_UPDATE_DISCONNECTED")
+
+        # P0-1: Entering COASTING_CORNER clears stale HOLD pending_shadow so no mixed poses!
+        core3, g3, _m3 = self._make_coast_owned(enabled=True, hot_enabled=True)
+        t3 = T0 + 30_000_000
+        core3.on_person_status(t3, json.dumps(pstatus(2, state="HOLD", reason="LOST_PENDING")))
+        core3.on_goal_shadow(t3 + 150_000_000, shadow(t3 + 150_000_000, x=1.85, y=0.7, stamp_ns=t3 - 5_000_000))
+        self.assertIsNotNone(core3.pending_shadow)
+        st_coast = dict(pstatus(3, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING"),
+                        trail_to_target_xy=[[0.0, 0.0], [1.4, 0.0]])
+        core3.on_person_status(t3 + 170_000_000, json.dumps(st_coast))
+        self.assertIsNone(core3.pending_shadow)
+        core3.on_execution_status(t3 + 190_000_000, json.dumps(exec_status(
+            source=str(g3.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-coast", seq=1)))
+        self.assertEqual(core3.pop_outbound_hot_updates(), [])
+
+        # P1-4: Weakened bridge watchdog > 2.6 s rejected.
+        with self.assertRaises(ValueError):
+            pf.Stage2BridgeConfig(corner_coast_watchdog_s=10.0).validate()
 
 
 if __name__ == "__main__":
