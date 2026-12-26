@@ -211,6 +211,8 @@ class PersonFollowConfig:
                 or not isinstance(self.trail_flyer_confirm_frames, int)
                 or self.trail_flyer_confirm_frames < 2):
             raise ValueError("invalid trail_flyer_confirm_frames")
+        if self.trail_following_enabled is True and self.goal_offset_m < self.too_close_m:
+            raise ValueError("trail_following_enabled requires goal_offset_m >= too_close_m")
 
 
 @dataclass(frozen=True)
@@ -422,10 +424,12 @@ class PersonFollowCore:
         self._lost_counterfactual_since_now_s: Optional[float] = None
         self.lost_05s_counterfactual = 0
 
-        # Breadcrumb trail state (TASK-030).
+        # Breadcrumb trail state (TASK-030 / TASK-030.1).
         self._trail: List[TrailPoint] = []
         self._trail_suspect: Optional[Tuple[float, float, int]] = None
         self._last_eval_odom: Optional[Tuple[float, float, float]] = None
+        self._last_obs_map: Optional[Tuple[float, float, float]] = None
+        self._trail_to_target_xy: List[List[float]] = []
         self.goal_selection_mode: Optional[str] = None
         self.trail_flyer_reject_count = 0
         self.trail_odom_reset_count = 0
@@ -454,6 +458,8 @@ class PersonFollowCore:
         self._trail.clear()
         self._trail_suspect = None
         self._last_eval_odom = None
+        self._last_obs_map = None
+        self._trail_to_target_xy = []
         self.goal_selection_mode = None
 
     def _cancel(self, state: str, reason: str, now_s: float) -> None:
@@ -902,9 +908,10 @@ class PersonFollowCore:
         ty: Optional[float] = None
         yaw: Optional[float] = None
         selected_mode = "line"
+        selected_trail_arc: Optional[float] = None
 
         if self.cfg.trail_following_enabled is True:
-            self._update_trail(px, py, rx, ry, msg_stamp_s)
+            obs_rejected = self._update_trail(px, py, rx, ry, msg_stamp_s)
             trail_pick = self._sample_trail_from_tail(self.cfg.goal_offset_m)
             if trail_pick is not None:
                 cand_x, cand_y, cand_yaw = trail_pick
@@ -917,12 +924,14 @@ class PersonFollowCore:
                 if clear >= self.cfg.min_clearance_m:
                     tx, ty, yaw = cand_x, cand_y, cand_yaw
                     selected_mode = "trail"
+                    selected_trail_arc = self.cfg.goal_offset_m
                 else:
-                    tfb = self._find_trail_fallback(rx, ry, self.cfg.goal_offset_m)
+                    tfb = self._find_trail_fallback(px, py, rx, ry, self.cfg.goal_offset_m)
                     if tfb is not None:
                         fbx, fby, fbyaw, s_used, fclear = tfb
                         tx, ty, yaw = fbx, fby, fbyaw
                         selected_mode = "trail_fallback"
+                        selected_trail_arc = s_used
                         self.map_clearance_m = fclear
                         self.blocked_backoff_m = float(s_used - self.cfg.goal_offset_m)
                         self.blocked_backoff = {
@@ -936,6 +945,13 @@ class PersonFollowCore:
                             "lateral_deg": 0.0,
                             "guard_kind": GUARD_KIND,
                         }
+            elif obs_rejected:
+                # P1-2 (TASK-030.1): when the trail is still short and the
+                # current frame was rejected as a depth spike or wall-pulled
+                # point, never fall through to line mode with the raw spike.
+                self._record_outcome("HOLD_TRAIL_POINT_REJECTED")
+                self._set_state(HOLD, "TARGET_BLOCKED", now_s)
+                return
 
         if tx is None or ty is None:
             tx = px + self.cfg.goal_offset_m * ux
@@ -978,12 +994,14 @@ class PersonFollowCore:
 
         self.goal_selection_mode = selected_mode
 
-        # Guard against a robot->goal chord passing through the current person
-        # disk (e.g. when the person walks back toward the robot).
+        # P1-3 (TASK-030.1): guard against a robot->goal chord passing through
+        # the current person disk (e.g. person walking back toward the robot).
+        # Emit DISTANCE_HOLD so the bridge triggers an immediate /task/stop.
         if (self.cfg.trail_following_enabled is True
                 and _segment_point_distance(rx, ry, tx, ty, px, py) < self.cfg.too_close_m):
+            self._trail_to_target_xy = []
             self._record_outcome("HOLD_GOAL_CROSSES_PERSON")
-            self._set_state(HOLD, "GOAL_TOO_CLOSE_TO_ROBOT", now_s)
+            self._set_state(HOLD, "DISTANCE_HOLD", now_s)
             return
 
         # TASK-029.1: do not emit a shadow that the bridge's unchanged 0.60 m
@@ -991,11 +1009,14 @@ class PersonFollowCore:
         # for such a non-issued target.  Once the person opens the gap this
         # frame is re-evaluated and the first valid target is emitted normally.
         if math.hypot(tx - rx, ty - ry) < self.cfg.min_goal_from_robot_m:
+            self._trail_to_target_xy = []
             self._record_outcome("HOLD_GOAL_TOO_CLOSE_TO_ROBOT")
             self._set_state(HOLD, "GOAL_TOO_CLOSE_TO_ROBOT", now_s)
             return
 
         assert yaw is not None
+        if self.cfg.trail_following_enabled is True:
+            self._trail_to_target_xy = self._build_trail_to_target_xy(rx, ry, tx, ty, selected_trail_arc)
         self._set_state(FOLLOWING, "FOLLOWING", now_s)
         self._record_outcome("FOLLOWING")
         last = self.last_goal
@@ -1101,14 +1122,23 @@ class PersonFollowCore:
         if cut > 0:
             del self._trail[:cut]
 
-    def _update_trail(self, px: float, py: float, rx: float, ry: float, stamp_s: float) -> None:
-        # 1) Reset trail on localization jump (> 0.15 m in < 0.5 s).
+    def _update_trail(self, px: float, py: float, rx: float, ry: float, stamp_s: float) -> bool:
+        """Update breadcrumb trail with flyer/reloc/loop guards.
+
+        Returns True iff the current observation was rejected as a spike or
+        obstacle-pulled point (so callers must not feed the raw spike to line mode).
+        """
+        # 1) P1-1 (TASK-030.1): speed-compensated relocalization jump check.
+        #    Normal 0.70 m/s cruising across a 0.25-0.45 s gap moves > 0.15 m
+        #    and must NOT falsely wipe the trail.
         if self._last_eval_odom is not None:
             prev_t, prev_rx, prev_ry = self._last_eval_odom
             odom_dt = float(stamp_s) - prev_t
-            if 0.0 < odom_dt < 0.5 and math.hypot(rx - prev_rx, ry - prev_ry) > self.cfg.trail_odom_jump_reset_m:
+            jump_thresh = max(self.cfg.trail_odom_jump_reset_m, 1.2 * max(odom_dt, 0.0) + 0.10)
+            if 0.0 < odom_dt < 0.5 and math.hypot(rx - prev_rx, ry - prev_ry) > jump_thresh:
                 self._trail.clear()
                 self._trail_suspect = None
+                self._last_obs_map = None
                 self.trail_odom_reset_count += 1
         self._last_eval_odom = (float(stamp_s), float(rx), float(ry))
 
@@ -1117,23 +1147,38 @@ class PersonFollowCore:
         if entry_clear is None or entry_clear < self.cfg.trail_entry_min_clearance_m:
             self._trail_suspect = None
             self._trim_trail(rx, ry)
-            return
+            return True
 
         if not self._trail:
             self._trail.append(TrailPoint(float(stamp_s), float(px), float(py)))
+            self._last_obs_map = (float(stamp_s), float(px), float(py))
             self._trail_suspect = None
-            return
+            return False
 
         tail = self._trail[-1]
         step = math.hypot(px - tail.x_m, py - tail.y_m)
-        if step < self.cfg.trail_min_step_m:
-            self._trail_suspect = None
-            self._trim_trail(rx, ry)
-            return
 
-        dt = max(float(stamp_s) - tail.stamp_s, 1e-3)
-        speed = step / dt
-        if step > self.cfg.trail_max_step_m or speed > self.cfg.trail_max_speed_mps:
+        # P1-2 (TASK-030.1): evaluate frame-to-frame speed against the previous
+        # accepted observation (not tail.stamp_s), catching sudden spikes after
+        # standing still for > 1 s.
+        if self._last_obs_map is not None:
+            obs_dt = max(float(stamp_s) - self._last_obs_map[0], 1e-3)
+            obs_step = math.hypot(px - self._last_obs_map[1], py - self._last_obs_map[2])
+            obs_speed = obs_step / obs_dt
+        else:
+            obs_dt = max(float(stamp_s) - tail.stamp_s, 1e-3)
+            obs_step = step
+            obs_speed = step / obs_dt
+
+        tail_dt = max(float(stamp_s) - tail.stamp_s, 1e-3)
+        tail_speed = step / tail_dt
+        is_flyer = (
+            step > self.cfg.trail_max_step_m
+            or obs_step > self.cfg.trail_max_step_m
+            or obs_speed > self.cfg.trail_max_speed_mps
+            or tail_speed > self.cfg.trail_max_speed_mps
+        )
+        if is_flyer:
             if (self._trail_suspect is not None
                     and math.hypot(px - self._trail_suspect[0], py - self._trail_suspect[1])
                     <= self.cfg.trail_flyer_cluster_radius_m):
@@ -1142,18 +1187,23 @@ class PersonFollowCore:
                     self._trail_suspect = (float(px), float(py), cnt)
                     self.trail_flyer_reject_count += 1
                     self._trim_trail(rx, ry)
-                    return
+                    return True
                 self._trail_suspect = None
             else:
                 self._trail_suspect = (float(px), float(py), 1)
                 self.trail_flyer_reject_count += 1
                 self._trim_trail(rx, ry)
-                return
+                return True
         else:
             self._trail_suspect = None
 
-        # 3) Loop pruning: if the person walks back onto an earlier trail point
-        #    (either closing a loop or reversing 180 deg), truncate the loop tail.
+        self._last_obs_map = (float(stamp_s), float(px), float(py))
+        if step < self.cfg.trail_min_step_m:
+            self._trim_trail(rx, ry)
+            return False
+
+        # 3) P2-1 (TASK-030.1): Loop pruning — scan ALL earlier matching points
+        #    and keep the smallest prune_idx so wide hairpins leave no stub.
         arc_back = 0.0
         prune_idx: Optional[int] = None
         for k in range(len(self._trail) - 2, -1, -1):
@@ -1164,15 +1214,15 @@ class PersonFollowCore:
                 d_tail = math.hypot(tail.x_m - a.x_m, tail.y_m - a.y_m)
                 if arc_back > 2.0 * self.cfg.trail_loop_prune_radius_m or d_new + 1e-6 < d_tail:
                     prune_idx = k
-                    break
         if prune_idx is not None:
             del self._trail[prune_idx + 1:]
             self.trail_loop_prune_count += 1
 
         self._trail.append(TrailPoint(float(stamp_s), float(px), float(py)))
         self._trim_trail(rx, ry)
+        return False
 
-    def _sample_trail_from_tail(self, arc_from_tail: float) -> Optional[Tuple[float, float, float]]:
+    def _point_at_arc_from_tail(self, arc_from_tail: float) -> Optional[Tuple[float, float, float]]:
         if len(self._trail) < 2 or arc_from_tail < 0.0:
             return None
         rem = float(arc_from_tail)
@@ -1188,25 +1238,67 @@ class PersonFollowCore:
                 frac = max(0.0, min(1.0, rem / seg))
                 x = p_next.x_m - frac * dx
                 y = p_next.y_m - frac * dy
-                yaw = math.atan2(dy, dx)
-                return x, y, yaw
+                return x, y, math.atan2(dy, dx)
             rem -= seg
         return None
 
-    def _find_trail_fallback(self, rx: float, ry: float, start_s: float):
+    def _sample_trail_from_tail(self, arc_from_tail: float) -> Optional[Tuple[float, float, float]]:
+        base = self._point_at_arc_from_tail(arc_from_tail)
+        if base is None:
+            return None
+        x, y, seg_yaw = base
+        # P2-2 (TASK-030.1): compute heading over a ~0.40 m forward chord along
+        # the trail to suppress +/-20 deg jitter on 0.12 m micro-segments.
+        ahead = self._point_at_arc_from_tail(max(0.0, float(arc_from_tail) - 0.40))
+        if ahead is not None:
+            cdx = ahead[0] - x
+            cdy = ahead[1] - y
+            if math.hypot(cdx, cdy) >= 0.15:
+                return x, y, math.atan2(cdy, cdx)
+        return x, y, seg_yaw
+
+    def _find_trail_fallback(self, px: float, py: float, rx: float, ry: float, start_s: float):
         total = self._trail_length()
         min_robot_dist = max(self.cfg.fallback_robot_margin_m, self.cfg.min_goal_from_robot_m)
         s = float(start_s) + self.cfg.fallback_step_m
         while s <= total + 1e-9:
-            sample = self._sample_trail_from_tail(min(s, total))
+            s_clamped = min(s, total)
+            sample = self._sample_trail_from_tail(s_clamped)
             if sample is not None:
                 x, y, yaw = sample
-                if math.hypot(x - rx, y - ry) >= min_robot_dist:
+                # P2-2 (TASK-030.1): verify Euclidean distance to person too.
+                if (math.hypot(x - rx, y - ry) >= min_robot_dist
+                        and math.hypot(x - px, y - py) >= self.cfg.fallback_min_person_distance_m):
                     clearance = self._clearance(x, y)
                     if clearance is not None and clearance >= self.cfg.min_clearance_m:
-                        return x, y, yaw, min(s, total), clearance
+                        return x, y, yaw, s_clamped, clearance
             s += self.cfg.fallback_step_m
         return None
+
+    def _build_trail_to_target_xy(self, rx: float, ry: float, tx: float, ty: float,
+                                  arc_from_tail: Optional[float]) -> List[List[float]]:
+        """P2-3 (TASK-030.1): export a polyline from robot to (tx, ty) only."""
+        pts: List[List[float]] = [[round(float(rx), 3), round(float(ry), 3)]]
+        if arc_from_tail is not None and len(self._trail) >= 2:
+            # Collect trail vertices from the robot-side prefix up to the cut.
+            total = self._trail_length()
+            target_from_head = max(0.0, total - float(arc_from_tail))
+            best_i = min(range(len(self._trail)),
+                         key=lambda idx: math.hypot(self._trail[idx].x_m - rx, self._trail[idx].y_m - ry))
+            acc = 0.0
+            for i in range(len(self._trail)):
+                if i > 0:
+                    acc += math.hypot(self._trail[i].x_m - self._trail[i - 1].x_m,
+                                      self._trail[i].y_m - self._trail[i - 1].y_m)
+                if i < best_i or acc > target_from_head - 0.05:
+                    continue
+                px_r, py_r = round(self._trail[i].x_m, 3), round(self._trail[i].y_m, 3)
+                if math.hypot(px_r - pts[-1][0], py_r - pts[-1][1]) >= 0.05:
+                    pts.append([px_r, py_r])
+        end_pt = [round(float(tx), 3), round(float(ty), 3)]
+        if math.hypot(end_pt[0] - pts[-1][0], end_pt[1] - pts[-1][1]) >= 0.02 or len(pts) < 2:
+            pts.append(end_pt)
+        return pts
 
     # ---------------------------------------------------------------- outbox
     def pop_shadow_goals(self) -> List[GoalShadow]:
@@ -1271,6 +1363,7 @@ class PersonFollowCore:
             "trail_odom_reset_count": int(self.trail_odom_reset_count),
             "trail_loop_prune_count": int(self.trail_loop_prune_count),
             "trail_polyline_xy": [[round(p.x_m, 3), round(p.y_m, 3)] for p in self._trail],
+            "trail_to_target_xy": [list(pt) for pt in self._trail_to_target_xy],
             "trigger_name": str(getattr(self.trigger, "name", type(self.trigger).__name__)),
             "trigger_is_placeholder": isinstance(self.trigger, FrontZoneStandTrigger),
         }

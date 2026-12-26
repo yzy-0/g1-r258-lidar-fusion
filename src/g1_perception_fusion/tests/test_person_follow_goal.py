@@ -1058,6 +1058,94 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(sim.core.state_reason, "TARGET_BLOCKED")
         self.assertEqual(sim.core.locked_id, 1)
 
+    def test_task030_1_p1_cruising_odom_does_not_false_reset_trail(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            trail_following_enabled=True,
+        )
+        enroll(sim)
+        sim.feed(101.2, [obs(1, 2.2, 0.0)])
+        sim.feed(101.4, [obs(1, 2.4, 0.0)])
+        # Normal 0.70 m/s cruise across a 0.30 s gap moves 0.21 m (> 0.15 m),
+        # which must NOT trigger a false relocalization trail reset.
+        sim.add_odom_to(101.7, x=0.21, y=0.0)
+        sim.core.on_map_cloud(101.7, "map", FAR_MAP)
+        sim.core.on_tracks([obs(1, 2.4, 0.0)], "base_link", 101.7, 101.7)
+        self.assertEqual(sim.core.trail_odom_reset_count, 0)
+        self.assertGreaterEqual(len(sim.core._trail), 3)
+
+    def test_task030_1_p1_flyer_never_leaks_to_line_mode_or_after_pause(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.3, goal_min_interval_s=0.1,
+            trail_following_enabled=True,
+        )
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        # Stand still for 1.2 s so tail.stamp_s is old, then inject a 0.55 m
+        # 1-frame spike (0.55 m in 0.05 s = 11 m/s > 2.5 m/s!).
+        t = 101.2
+        for _ in range(12):
+            sim.feed(t, [obs(1, 2.0, 0.0)])
+            t += 0.1
+        sim.core.pop_shadow_goals()
+        sim.feed(t + 0.05, [obs(1, 2.55, 0.0)])
+        self.assertGreaterEqual(sim.core.trail_flyer_reject_count, 1)
+        # Trail is short (<1.0 m), and rejected spike must NOT leak to line mode!
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "TARGET_BLOCKED")
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+
+    def test_task030_1_p1_cross_person_core_emits_stopping_distance_hold(self):
+        # Validate config rejects goal_offset_m < too_close_m when trail enabled.
+        with self.assertRaises(ValueError):
+            pf.PersonFollowConfig(
+                enabled=True, dry_run=True, trail_following_enabled=True,
+                too_close_m=1.0, hold_max_m=1.2, goal_offset_m=0.9,
+            ).validate()
+
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            trail_following_enabled=True,
+        )
+        enroll(sim)
+        # Walk out along +X, then sidestep and walk back so a trail point stays
+        # beyond the person on the robot->target chord.
+        t = 101.2
+        for x, y in ((2.3, 0.0), (2.6, 0.0), (2.9, 0.0), (3.1, 0.4), (2.8, 0.9), (2.2, 0.9), (1.5, 0.4)):
+            sim.feed(t, [obs(1, x, y)])
+            t += 0.3
+        # Force robot=(0,0), person=(1.4,0.0) while trail tail lies past person
+        # at (2.8, 0.0) -> sampled target (1.8, 0.0) puts person directly on
+        # robot->target chord (< too_close_m) and MUST trigger DISTANCE_HOLD!
+        sim.core._trail = [
+            pf.TrailPoint(t, 1.5, 0.0),
+            pf.TrailPoint(t + 0.1, 2.1, 0.0),
+            pf.TrailPoint(t + 0.2, 2.8, 0.0),
+        ]
+        sim.core._last_obs_map = (t + 0.2, 1.4, 0.0)
+        sim.feed(t + 0.3, [obs(1, 1.4, 0.0)])
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "DISTANCE_HOLD")
+
+    def test_task030_1_p2_trail_to_target_xy_ends_at_target_not_person(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.3, goal_min_interval_s=0.1,
+            trail_following_enabled=True,
+        )
+        enroll(sim, x=1.6)
+        t = 101.2
+        for x in (1.8, 2.0, 2.2, 2.4, 2.6, 2.8, 3.0):
+            sim.feed(t, [obs(1, x, 0.0)])
+            t += 0.25
+        status = sim.core.status_dict(t)
+        poly = status["trail_to_target_xy"]
+        self.assertGreaterEqual(len(poly), 2)
+        # Starts at robot (0,0) and ends at target (2.0, 0.0), NOT person (3.0, 0.0).
+        self.assertAlmostEqual(poly[0][0], 0.0, delta=0.05)
+        self.assertAlmostEqual(poly[-1][0], 2.0, delta=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
