@@ -1540,6 +1540,24 @@ class CornerCoastingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pf.PersonFollowConfig(enabled=True, dry_run=True, **bad_kwargs).validate()
 
+    def test_task032_5_ten_hz_odom_does_not_false_cancel_stale_during_corner_coast(self):
+        # Live G1 /odom is 10 Hz (100 ms) while tracked_objects_3d is 15 Hz (67 ms),
+        # so track stamp can be 60-90 ms ahead of the latest healthy /odom sample.
+        sim, t = self._walk_corner_trail(corner_enabled=True)
+        sim.feed(t, [])
+        sim.feed(t + 0.26, [])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        # Advance /odom only at 10 Hz while feeding 15 Hz empty tracks (dt_stamp up to 0.08 s > 0.05 s).
+        last_odom_t = sim._odom_next - 0.02
+        for k in range(1, 12):
+            tk = t + 0.26 + k * 0.067
+            if tk - last_odom_t >= 0.10:
+                last_odom_t = tk - 0.075  # deliberately 75 ms behind track stamp
+                sim.core.on_odom(pf.OdomSample.from_xy_yaw(last_odom_t, 0.80, 0.0, 0.0), tk)
+            sim.core.on_map_cloud(tk, "map", FAR_MAP)
+            sim.core.on_tracks([], "base_link", tk, tk)
+            self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+
 
 if __name__ == "__main__":
     unittest.main()

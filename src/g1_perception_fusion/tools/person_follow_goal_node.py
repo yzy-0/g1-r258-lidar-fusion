@@ -862,8 +862,11 @@ class PersonFollowCore:
             last = self._odom_history[-1]
             dt_now = float(now_s) - last.stamp_s
             dt_stamp = float(stamp_s) - last.stamp_s
+            # Real G1 /odom publishes at 10 Hz (100 ms period) while tracked_objects_3d
+            # runs at 15 Hz (67 ms), so dt_stamp routinely reaches 55-110 ms even when
+            # /odom is completely healthy.  Use odom_stale_timeout_s (not 50 ms) here.
             if (0.0 <= dt_now <= self.cfg.odom_stale_timeout_s
-                    and abs(dt_stamp) <= self.cfg.odom_max_nearest_dt_s):
+                    and abs(dt_stamp) <= self.cfg.odom_stale_timeout_s):
                 return (last.x_m, last.y_m, last.yaw_rad)
         return None
 
