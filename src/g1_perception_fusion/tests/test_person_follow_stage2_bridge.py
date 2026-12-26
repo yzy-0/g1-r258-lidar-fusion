@@ -1528,6 +1528,79 @@ class CornerCoastingBridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pf.Stage2BridgeConfig(corner_coast_watchdog_s=10.0).validate()
 
+    def test_task032_2_ros1_order_corner_entry_and_watchdog_no_leak(self):
+        # 1) Real ROS1 cross-topic ordering: forced entry goal_shadow arrives BEFORE
+        #    COASTING_CORNER status (while bridge still caches HOLD/LOST_PENDING).
+        #    Matching last_goal_source_stamp_s (<= 1 ms) MUST promote & emit 1 hot_update!
+        core, g1, mono = self._make_coast_owned(enabled=True, hot_enabled=True)
+        t1 = T0 + 40_000_000
+        mono[0] = 600.0
+        core.on_person_status(t1, json.dumps(pstatus(2, state="HOLD", reason="LOST_PENDING")))
+        entry_stamp_ns = t1 + 10_000_000
+        core.on_goal_shadow(
+            t1 + 20_000_000,
+            shadow(t1 + 20_000_000, x=1.35, y=0.20, yaw=0.25, stamp_ns=entry_stamp_ns),
+        )
+        self.assertIsNotNone(core.pending_shadow)
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+        st_coast_match = dict(
+            pstatus(3, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7),
+            last_goal_source_stamp_s=entry_stamp_ns / 1e9,
+            trail_to_target_xy=[[0.0, 0.0], [1.35, 0.20]],
+        )
+        core.on_person_status(t1 + 25_000_000, json.dumps(st_coast_match))
+        self.assertIsNone(core.pending_shadow)
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+        hot = core.pop_outbound_hot_updates()
+        self.assertEqual(len(hot), 1)
+        self.assertAlmostEqual(hot[0].target_x, 1.35, places=6)
+        self.assertEqual(core.pop_outbound_stops(), [])
+
+        # Mismatched timestamp (stale HOLD residual) is STILL cleared (0 hot_update)!
+        core_mis, _gm, mono_m = self._make_coast_owned(enabled=True, hot_enabled=True)
+        tm = T0 + 40_000_000
+        mono_m[0] = 600.0
+        core_mis.on_person_status(tm, json.dumps(pstatus(2, state="HOLD", reason="LOST_PENDING")))
+        core_mis.on_goal_shadow(
+            tm + 20_000_000,
+            shadow(tm + 20_000_000, x=1.85, y=0.70, stamp_ns=tm - 5_000_000),
+        )
+        self.assertIsNotNone(core_mis.pending_shadow)
+        st_coast_other = dict(
+            pstatus(3, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7),
+            last_goal_source_stamp_s=(tm + 15_000_000) / 1e9,
+            trail_to_target_xy=[[0.0, 0.0], [1.35, 0.0]],
+        )
+        core_mis.on_person_status(tm + 25_000_000, json.dumps(st_coast_other))
+        self.assertIsNone(core_mis.pending_shadow)
+        self.assertEqual(core_mis.pop_outbound_hot_updates(), [])
+
+        # 2) P1: Past 2.6 s watchdog with pending_shadow present + late FOLLOWING
+        #    MUST immediately STOP(CORNER_COAST_WATCHDOG_TIMEOUT) with hot_updates=0, stops=1!
+        core_wd, _gw, mono_w = self._make_coast_owned(enabled=True, hot_enabled=True)
+        tw = T0 + 40_000_000
+        mono_w[0] = 700.0
+        core_wd.on_person_status(tw, json.dumps(pstatus(
+            2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        # Stage a pending_shadow while HOLD/LOST_PENDING arrives mid-coast (doesn't reset watchdog).
+        core_wd.on_person_status(tw + 20_000_000, json.dumps(pstatus(
+            3, state="HOLD", reason="LOST_PENDING", locked_id=7)))
+        core_wd.on_goal_shadow(
+            tw + 40_000_000,
+            shadow(tw + 40_000_000, x=1.9, y=0.3, stamp_ns=tw + 35_000_000),
+        )
+        self.assertIsNotNone(core_wd.pending_shadow)
+        # Advance monotonic clock past 2.6 s and deliver a late FOLLOWING status.
+        mono_w[0] = 702.65
+        core_wd.on_person_status(tw + 50_000_000, json.dumps(pstatus(
+            4, state="FOLLOWING", reason="FOLLOWING", locked_id=7)))
+        self.assertEqual(core_wd.state, pf.BRIDGE_STOPPING)
+        self.assertEqual(core_wd.state_reason, "CORNER_COAST_WATCHDOG_TIMEOUT")
+        self.assertIsNone(core_wd.pending_shadow)
+        self.assertEqual(core_wd.pop_outbound_hot_updates(), [])
+        self.assertEqual(core_wd.pop_outbound_goals(), [])
+        self.assertEqual(len(core_wd.pop_outbound_stops()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

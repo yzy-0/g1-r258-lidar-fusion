@@ -2095,9 +2095,14 @@ def main() -> None:
             now = rospy.Time.now().to_sec()
             header = msg.header
             people = [_ros_obs_to_person(o, str(header.frame_id)) for o in msg.objects]
+            prev_seq = core.state_seq
             core.on_tracks(people, str(header.frame_id), _ros_stamp_s(header), now)
-            drain_goals()
-            publish_status(now)
+            if core.state_seq != prev_seq:
+                publish_status(now, force=True)
+                drain_goals()
+            else:
+                drain_goals()
+                publish_status(now)
 
     def on_odom(msg: Odometry) -> None:
         with core_lock:
@@ -2107,10 +2112,15 @@ def main() -> None:
             sample = OdomSample(stamp_s=_ros_stamp_s(msg.header), x_m=float(p.x), y_m=float(p.y),
                                 qx=float(q.x), qy=float(q.y), qz=float(q.z), qw=float(q.w),
                                 frame_id=str(msg.header.frame_id), child_frame_id=str(msg.child_frame_id))
+            prev_seq = core.state_seq
             core.on_odom(sample, now)
             # A deferred odom-bracket evaluation may emit a shadow goal or a cancel.
-            drain_goals()
-            publish_status(now)
+            if core.state_seq != prev_seq:
+                publish_status(now, force=True)
+                drain_goals()
+            else:
+                drain_goals()
+                publish_status(now)
 
     def on_map(msg: PointCloud2) -> None:
         with core_lock:
@@ -2135,9 +2145,14 @@ def main() -> None:
     def on_timer(_event: object) -> None:
         with core_lock:
             now = rospy.Time.now().to_sec()
+            prev_seq = core.state_seq
             core.tick(now)
-            drain_goals()
-            publish_status(now)
+            if core.state_seq != prev_seq:
+                publish_status(now, force=True)
+                drain_goals()
+            else:
+                drain_goals()
+                publish_status(now)
 
     rospy.Subscriber("/perception/tracked_objects_3d", TrackedObject3DArray, on_tracks, queue_size=10)
     rospy.Subscriber("/odom", Odometry, on_odom, queue_size=50)

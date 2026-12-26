@@ -1470,6 +1470,23 @@ class CornerCoastingTests(unittest.TestCase):
         self.assertEqual(sim.core.state, pf.CANCEL_LOST)
         self.assertEqual(sim.core.state_reason, "CORNER_COAST_TRAIL_EXHAUSTED")
 
+    def test_task032_2_ros_callbacks_publish_status_before_drain_goals_on_state_change(self):
+        source = Path(pf.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        checked = set()
+        for node in ast.walk(main_fn):
+            if isinstance(node, ast.FunctionDef) and node.name in ("on_tracks", "on_odom", "on_timer"):
+                src_seg = ast.get_source_segment(source, node) or ""
+                self.assertIn("prev_seq = core.state_seq", src_seg)
+                self.assertIn("if core.state_seq != prev_seq:", src_seg)
+                idx_pub = src_seg.find("publish_status(now, force=True)")
+                idx_drain = src_seg.find("drain_goals()", idx_pub)
+                self.assertGreater(idx_pub, 0)
+                self.assertGreater(idx_drain, idx_pub)
+                checked.add(node.name)
+        self.assertEqual(checked, {"on_tracks", "on_odom", "on_timer"})
+
 
 if __name__ == "__main__":
     unittest.main()

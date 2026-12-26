@@ -908,8 +908,22 @@ class Stage2BridgeCore:
         baseline = self.pending_shadow_person_seq
         seq_increased = (isinstance(seq, int) and not isinstance(seq, bool)
                          and (baseline is None or seq > baseline))
+        # TASK-032.2 (P0): Across separate ROS1 topics, the forced entry goal_shadow
+        # for COASTING_CORNER can arrive slightly before the COASTING_CORNER status.
+        # Only promote it if last_goal_source_stamp_s matches pending_shadow.stamp_ns
+        # within <= 1 ms AND _valid_following_status passes; otherwise clear it so
+        # stale HOLD residuals can never mix with the new frozen coast trail.
+        if state == "COASTING_CORNER":
+            last_stamp_s = p.get("last_goal_source_stamp_s")
+            if (_finite(last_stamp_s)
+                    and abs(float(last_stamp_s) * 1e9 - float(self.pending_shadow.stamp_ns)) <= 1_000_000.0
+                    and self._valid_following_status(now_ns)):
+                self._try_pending_shadow(now_ns)
+            else:
+                self._clear_pending_shadow()
+            return
         invalidating = (
-            state in ("IDLE", "ARMED", "COASTING_CORNER")
+            state in ("IDLE", "ARMED")
             or (isinstance(state, str) and state.startswith("CANCEL_"))
             or (state == "HOLD" and reason == DISTANCE_HOLD_REASON)
         )
@@ -1002,6 +1016,19 @@ class Stage2BridgeCore:
                 return  # older/out-of-order status on the same topic
         self.person_status = p
         self.person_status_rx_ns = now
+
+        # TASK-032.2 (P1): Check independent 2.6 s corner-coast watchdog BEFORE
+        # _pending_shadow_on_person_status() so an expired coast window with a
+        # late FOLLOWING status can NEVER leak a hot_update on the stop tick.
+        if (self.state not in LATCHED_STATES
+                and self.state not in STOPPING_OR_FAULT
+                and self._has_claim()
+                and self.cfg.corner_coasting_enabled is True
+                and self._coast_started_mono is not None
+                and (float(self._monotonic_fn()) - self._coast_started_mono) > self.cfg.corner_coast_watchdog_s):
+            self._trigger_stop(now, "CORNER_COAST_WATCHDOG_TIMEOUT")
+            return
+
         self._pending_shadow_on_person_status(now, p)
 
         if self.state in LATCHED_STATES or self.state in STOPPING_OR_FAULT:
@@ -1012,13 +1039,6 @@ class Stage2BridgeCore:
         st = p["state"]
         reason = p["state_reason"]
         seq = p["state_seq"]
-        # P0-4: ALWAYS check coast watchdog deadline BEFORE clearing clock on any
-        # state transition (a late FOLLOWING or HOLD after 2.6 s cannot erase timeout!).
-        if (self.cfg.corner_coasting_enabled is True
-                and self._coast_started_mono is not None
-                and (float(self._monotonic_fn()) - self._coast_started_mono) > self.cfg.corner_coast_watchdog_s):
-            self._trigger_stop(now, "CORNER_COAST_WATCHDOG_TIMEOUT")
-            return
         if st == "FOLLOWING":
             if not (p["enabled"] is True and p["dry_run"] is True and p["locked_id"] is not None):
                 self._trigger_stop(now, "FOLLOWING_STATUS_INVALID")
@@ -1247,6 +1267,9 @@ class Stage2BridgeCore:
         already_episode = self.state in STOPPING_OR_FAULT
         if already_episode and new_state == BRIDGE_STOPPING:
             return
+        self._clear_pending_shadow()
+        self._out_goals.clear()
+        self._out_hot_updates.clear()
         self._retire_claims()
         self._enqueue_stop(now_ns, reason, start_episode=not already_episode)
         self._set_state(new_state, reason, now_ns)
