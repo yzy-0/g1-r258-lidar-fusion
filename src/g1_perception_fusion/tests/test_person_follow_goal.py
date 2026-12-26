@@ -1479,7 +1479,7 @@ class CornerCoastingTests(unittest.TestCase):
             if isinstance(node, ast.FunctionDef) and node.name in ("on_tracks", "on_odom", "on_timer"):
                 src_seg = ast.get_source_segment(source, node) or ""
                 self.assertIn("prev_seq = core.state_seq", src_seg)
-                self.assertIn("if core.state_seq != prev_seq:", src_seg)
+                self.assertIn("if core.state_seq != prev_seq or core.has_pending_trail_goal():", src_seg)
                 idx_pub = src_seg.find("publish_status(now, force=True)")
                 idx_drain = src_seg.find("drain_goals()", idx_pub)
                 self.assertGreater(idx_pub, 0)
@@ -1557,6 +1557,82 @@ class CornerCoastingTests(unittest.TestCase):
             sim.core.on_map_cloud(tk, "map", FAR_MAP)
             sim.core.on_tracks([], "base_link", tk, tk)
             self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+
+
+class TrailContinuityTests(unittest.TestCase):
+    def _sim(self):
+        sim = Sim(too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+                  fallback_min_person_distance_m=0.9, min_goal_from_robot_m=0.65,
+                  goal_min_displacement_m=0.60, goal_min_interval_s=1.0,
+                  trail_following_enabled=True, corner_coasting_enabled=True)
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        return sim
+
+    def _noisy_walk(self, obstacles=FAR_MAP):
+        sim = self._sim()
+        # Straight progress with lateral variation. The last metre of arc
+        # ends inside the person's disk, although older safe footprints exist.
+        pts = [(0.7 + i * 0.15, 0.08 * (-1)**i) for i in range(11)]
+        sim.core._trail = [pf.TrailPoint(100 + i * 0.1, x, y)
+                           for i, (x, y) in enumerate(pts)]
+        sim.core._last_obs_map = (101., *pts[-1])
+        sim.feed(101.1, [obs(1, *pts[-1])], map_points=obstacles)
+        return sim
+
+    def test_continuity_arc_shortcut_reselects_safe_trail(self):
+        sim = self._noisy_walk()
+        c = sim.core
+        self.assertEqual(c.state, pf.FOLLOWING)
+        self.assertEqual(c.goal_selection_mode, "trail_spacing")
+        x, y = c._trail_to_target_xy[-1]
+        self.assertGreaterEqual(math.hypot(x - 2.2, y - 0.08), 0.899)
+        self.assertGreaterEqual(math.hypot(x, y), 0.65)
+        self.assertEqual(c.pop_shadow_goals(), [])  # valid active target is not churned
+
+    def test_continuity_safety_pullback_overrides_throttle_and_refreshes_map(self):
+        sim = self._noisy_walk()
+        c = sim.core
+        c.last_goal = pf.GoalShadow(101.1, 1.49, 0., 0., 1, 2)
+        c.last_goal_stamp_s = 101.1
+        sim.feed(101.2, [obs(1, 2.2, 0.08)])
+        updates = c.pop_shadow_goals()
+        self.assertEqual(len(updates), 1)
+        self.assertLess(abs(updates[0].x_m - 1.49), sim.cfg.goal_min_displacement_m)
+        self.assertEqual(c.status_dict(101.2)["spacing_update_stamp_s"], 101.2)
+        sim.feed(101.3, [obs(1, 2.2, 0.08)], map_points=[(0.45, 0.0)])
+        self.assertEqual(c.state_reason, "DISTANCE_HOLD")
+        self.assertEqual(c.pop_shadow_goals(), [])
+
+    def test_continuity_wall_across_prefix_still_stops(self):
+        sim = self._noisy_walk([(0.45, 0.0)])
+        self.assertEqual(sim.core.state_reason, "DISTANCE_HOLD")
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+
+    def test_continuity_distance_stop_reissues_same_target_once(self):
+        sim = self._sim()
+        sim.feed(101.1, [obs(1, 1.15)])
+        self.assertEqual(sim.core.state_reason, "DISTANCE_HOLD")
+        for t in (101.15, 101.20):
+            sim.feed(t, [obs()])
+            self.assertEqual(sim.core.pop_shadow_goals(), [])
+        for t in (101.40, 101.5, 101.6, 102.2):
+            sim.feed(t, [obs()])
+        goals = sim.core.pop_shadow_goals()
+        self.assertEqual(len(goals), 1)
+        self.assertAlmostEqual(goals[0].x_m, 1.0)
+        self.assertGreaterEqual(goals[0].stamp_s, 101.4)
+
+    def test_continuity_no_resume_on_lost_or_unsafe_path(self):
+        sim = self._sim()
+        sim.feed(101.1, [obs(1, 1.15)])
+        sim.feed(101.2, [])
+        for t in (101.35, 101.5, 101.65):
+            sim.feed(t, [obs()], map_points=[(0.45, 0.0)])
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+        self.assertNotEqual(sim.core.state, pf.FOLLOWING)
+        sim.feed(101.7, [obs(1, 0.6)])
+        self.assertEqual(sim.core.state, pf.CANCEL_TOO_CLOSE)
 
 
 if __name__ == "__main__":

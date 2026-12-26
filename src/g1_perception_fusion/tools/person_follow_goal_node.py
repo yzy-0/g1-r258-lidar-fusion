@@ -451,6 +451,8 @@ class PersonFollowCore:
         self.last_goal: Optional[GoalShadow] = None
         self.last_goal_stamp_s: Optional[float] = None
         self._goals: List[GoalShadow] = []
+        self._distance_stop_s: Optional[float] = None
+        self._spacing_update_stamp_s: Optional[float] = None
 
         self.last_command: Optional[str] = None
         self.last_command_result: Optional[str] = None
@@ -462,6 +464,7 @@ class PersonFollowCore:
         self._map_stamp_s: Optional[float] = None
         self._map_frame_id: Optional[str] = None
         self._map_points: Optional[Tuple[Tuple[float, float], ...]] = None
+        self._map_array = None
         self._map_invalid_reason: Optional[str] = None
         self._odom_failure_reason: Optional[str] = None
         self._pending_eval: Optional[Tuple[PersonObservation, Tuple[PersonObservation, ...], float]] = None
@@ -507,6 +510,10 @@ class PersonFollowCore:
 
     # ------------------------------------------------------------------ state
     def _set_state(self, state: str, reason: str, now_s: float) -> None:
+        if state == HOLD and reason == "DISTANCE_HOLD" and self.cfg.trail_following_enabled:
+            self._distance_stop_s = now_s
+            self._spacing_update_stamp_s = None
+            self._trail_to_target_xy = []
         if state != self.state or reason != self.state_reason:
             self.state = state
             self.state_reason = reason
@@ -518,6 +525,8 @@ class PersonFollowCore:
         self.locked_since_s = None
         self.last_goal = None
         self.last_goal_stamp_s = None
+        self._distance_stop_s = None
+        self._spacing_update_stamp_s = None
         self.d_person_m = None
         self._missing_since_now_s = None
         self.odom_dt_ms = None
@@ -688,6 +697,7 @@ class PersonFollowCore:
         A wrong frame / NaN / empty cloud clears the old cloud so it can never
         be silently reused.  Points are expected in map frame, XY projection.
         """
+        self._map_array = None
         if not _finite(stamp_s) or float(stamp_s) <= 0.0 or frame_id != "map":
             self._map_stamp_s = None
             self._map_frame_id = None
@@ -726,13 +736,19 @@ class PersonFollowCore:
             return "MAP_STALE"
         return None
 
+    def _cloud_array(self):
+        # All clearance queries on this immutable cloud share one conversion.
+        if self._map_array is None:
+            self._map_array = _np.asarray(self._map_points, dtype=_np.float64)
+        return self._map_array
+
     def _clearance(self, x: float, y: float) -> Optional[float]:
         pts = self._map_points
         if not pts:
             return None
         if _np is not None:
             try:
-                return _clearance_numpy(pts, x, y)
+                return _clearance_numpy(self._cloud_array(), x, y)
             except Exception:
                 pass  # defensive: any optional-numpy issue falls back to pure Python
         return _clearance_python(pts, x, y)
@@ -839,6 +855,7 @@ class PersonFollowCore:
         if (self.cfg.corner_coasting_enabled is True
                 and self.cfg.trail_following_enabled is True
                 and self.state != COASTING_CORNER
+                and self._distance_stop_s is None
                 and ms >= self.cfg.corner_coast_enter_s
                 and stamp_s is not None):
             if self._try_enter_corner_coast(valid_people, stamp_s, now_s):
@@ -922,7 +939,7 @@ class PersonFollowCore:
         min_clr2 = self.cfg.min_clearance_m * self.cfg.min_clearance_m
         if _np is not None:
             try:
-                arr = _np.asarray(pts, dtype=_np.float64)
+                arr = self._cloud_array()
                 px = arr[:, 0] - float(x0)
                 py = arr[:, 1] - float(y0)
                 t = _np.clip((px * dx + py * dy) / seg_len2, 0.0, 1.0)
@@ -1021,6 +1038,7 @@ class PersonFollowCore:
         self._goals.append(shadow)
         self.last_goal = shadow
         self.last_goal_stamp_s = float(msg_stamp_s)
+        self._spacing_update_stamp_s = None
         self.would_be_goal_count += 1
         if self.would_be_goal_count > 1:
             self.would_be_supersede_count += 1
@@ -1409,6 +1427,7 @@ class PersonFollowCore:
         selected_mode = "line"
         selected_trail_arc: Optional[float] = None
 
+        obs_rejected = False
         if self.cfg.trail_following_enabled is True:
             obs_rejected = self._update_trail(px, py, rx, ry, msg_stamp_s)
             if not obs_rejected:
@@ -1494,17 +1513,30 @@ class PersonFollowCore:
                 }
             yaw = math.atan2(py - ty, px - tx)
 
+        # A metre of noisy breadcrumb arc may give much less than a metre
+        # of separation. Move back along the observed path, never past the
+        # robot or through a returning person. Keep the stop if no fit exists.
+        spacing_update = False
         self.goal_selection_mode = selected_mode
-
-        # P1-3 (TASK-030.1): guard against a robot->goal chord passing through
-        # the current person disk (e.g. person walking back toward the robot).
-        # Emit DISTANCE_HOLD so the bridge triggers an immediate /task/stop.
-        if (self.cfg.trail_following_enabled is True
+        if (self.cfg.trail_following_enabled
                 and _segment_point_distance(rx, ry, tx, ty, px, py) < self.cfg.too_close_m):
-            self._trail_to_target_xy = []
-            self._record_outcome("HOLD_GOAL_CROSSES_PERSON")
-            self._set_state(HOLD, "DISTANCE_HOLD", now_s)
-            return
+            pick = None
+            if (selected_trail_arc is not None and not obs_rejected
+                    and math.hypot(tx - px, ty - py) < self.cfg.too_close_m
+                    and (px - tx) * (tx - rx) + (py - ty) * (ty - ry) > 0.0):
+                pick = self._spacing_target(rx, ry, px, py, selected_trail_arc)
+            if pick is None:
+                self._record_outcome("HOLD_GOAL_CROSSES_PERSON")
+                self._set_state(HOLD, "DISTANCE_HOLD", now_s)
+                return
+            tx, ty, yaw, selected_trail_arc, self.map_clearance_m = pick
+            self.goal_selection_mode = "trail_spacing"
+            self.blocked_backoff = None
+            self.blocked_backoff_m = selected_trail_arc - self.cfg.goal_offset_m
+            prev = self.last_goal
+            spacing_update = prev is not None and (
+                _segment_point_distance(rx, ry, prev.x_m, prev.y_m, px, py) < self.cfg.too_close_m
+                or not self._segment_clear(rx, ry, prev.x_m, prev.y_m))
 
         # TASK-029.1: do not emit a shadow that the bridge's unchanged 0.60 m
         # short-path guard would certainly reject, and never advance last_goal
@@ -1519,25 +1551,57 @@ class PersonFollowCore:
         assert yaw is not None
         if self.cfg.trail_following_enabled is True:
             self._trail_to_target_xy = self._build_trail_to_target_xy(rx, ry, tx, ty, selected_trail_arc)
+        resume = self._distance_stop_s is not None
+        if resume:
+            # Wait out the stop and navigation feedback cycle. Re-evaluate
+            # from a new observation, including after intermediate odom holds.
+            if (msg_stamp_s - self._distance_stop_s < 0.25 or obs_rejected
+                    or now_s - msg_stamp_s > self.cfg.frame_max_age_s
+                    or (self.goal_selection_mode != "trail_spacing"
+                        and not self._safe_follow_prefix(rx, ry, tx, ty, px, py, selected_trail_arc))):
+                self._trail_to_target_xy = []
+                self._set_state(HOLD, "TARGET_BLOCKED", now_s)
+                return
         self._set_state(FOLLOWING, "FOLLOWING", now_s)
         self._record_outcome("FOLLOWING")
-        last = self.last_goal
-        if last is None:
-            issue = True
-        else:
-            disp = math.hypot(tx - last.x_m, ty - last.y_m)
-            dt = float(msg_stamp_s) - float(self.last_goal_stamp_s if self.last_goal_stamp_s is not None else msg_stamp_s)
-            issue = (disp >= self.cfg.goal_min_displacement_m and dt >= self.cfg.goal_min_interval_s)
-        if issue:
-            shadow = GoalShadow(stamp_s=float(msg_stamp_s), x_m=float(tx), y_m=float(ty),
-                                yaw_rad=float(yaw), target_id=int(target.object_id),
-                                seq=self.would_be_goal_count + 1)
-            self._goals.append(shadow)
-            self.last_goal = shadow
-            self.last_goal_stamp_s = float(msg_stamp_s)
-            self.would_be_goal_count += 1
-            if self.would_be_goal_count > 1:
-                self.would_be_supersede_count += 1
+        if self._maybe_emit_goal(tx, ty, yaw, msg_stamp_s, rx, ry, force=resume or spacing_update):
+            self._distance_stop_s = None
+            if spacing_update and not resume:
+                self._spacing_update_stamp_s = float(msg_stamp_s)
+
+    def _safe_follow_prefix(self, rx: float, ry: float, tx: float, ty: float,
+                            px: float, py: float, arc: Optional[float]) -> bool:
+        """Check the direct chord and each segment of the replacement path."""
+        if not self._segment_clear(rx, ry, tx, ty):
+            return False
+        path = self._build_trail_to_target_xy(rx, ry, tx, ty, arc)
+        if len(path) == 2:
+            return _segment_point_distance(rx, ry, tx, ty, px, py) >= self.cfg.too_close_m
+        path[0], path[-1] = [rx, ry], [tx, ty]
+        return all(_segment_point_distance(*a, *b, px, py) >= self.cfg.too_close_m
+                   and self._segment_clear(*a, *b) for a, b in zip(path, path[1:]))
+
+    def _spacing_target(self, rx: float, ry: float, px: float, py: float, start_arc: float):
+        total = self._trail_length()
+        arc = start_arc
+        min_step = max(self.cfg.min_goal_from_robot_m, self.cfg.fallback_robot_margin_m)
+        while arc < total:
+            arc = min(total, arc + self.cfg.fallback_step_m)
+            sample = self._sample_trail_from_tail(arc)
+            if sample is None:
+                break
+            x, y, yaw = sample
+            if ((x - rx) * (px - rx) + (y - ry) * (py - ry) <= 0.0
+                    or math.hypot(x - rx, y - ry) < min_step):
+                break
+            if (_segment_point_distance(rx, ry, x, y, px, py)
+                    < max(self.cfg.fallback_min_person_distance_m, self.cfg.too_close_m)):
+                continue
+            # Bound the expensive cloud checks to one candidate per frame.
+            if self._safe_follow_prefix(rx, ry, x, y, px, py, arc):
+                return x, y, yaw, arc, self._clearance(x, y)
+            break
+        return None
 
     def _find_fallback(self, px: float, py: float, rx: float, ry: float, d: float):
         """Search along person->robot for the first point with positive proxy clearance.
@@ -1807,6 +1871,9 @@ class PersonFollowCore:
         return pts
 
     # ---------------------------------------------------------------- outbox
+    def has_pending_trail_goal(self) -> bool:
+        return self.cfg.trail_following_enabled and bool(self._goals)
+
     def pop_shadow_goals(self) -> List[GoalShadow]:
         out = list(self._goals)
         self._goals.clear()
@@ -1863,6 +1930,8 @@ class PersonFollowCore:
             "auto_rearm_after_lost": bool(self.cfg.auto_rearm_after_lost),
             "trail_following_enabled": bool(self.cfg.trail_following_enabled),
             "goal_selection_mode": self.goal_selection_mode,
+            "spacing_update_stamp_s": self._spacing_update_stamp_s,
+            "distance_resume_pending": self._distance_stop_s is not None,
             "trail_point_count": len(self._trail),
             "trail_length_m": round(self._trail_length(), 3),
             "trail_flyer_reject_count": int(self.trail_flyer_reject_count),
@@ -2150,7 +2219,7 @@ def main() -> None:
             people = [_ros_obs_to_person(o, str(header.frame_id)) for o in msg.objects]
             prev_seq = core.state_seq
             core.on_tracks(people, str(header.frame_id), _ros_stamp_s(header), now)
-            if core.state_seq != prev_seq:
+            if core.state_seq != prev_seq or core.has_pending_trail_goal():
                 publish_status(now, force=True)
                 drain_goals()
             else:
@@ -2168,7 +2237,7 @@ def main() -> None:
             prev_seq = core.state_seq
             core.on_odom(sample, now)
             # A deferred odom-bracket evaluation may emit a shadow goal or a cancel.
-            if core.state_seq != prev_seq:
+            if core.state_seq != prev_seq or core.has_pending_trail_goal():
                 publish_status(now, force=True)
                 drain_goals()
             else:
@@ -2200,7 +2269,7 @@ def main() -> None:
             now = rospy.Time.now().to_sec()
             prev_seq = core.state_seq
             core.tick(now)
-            if core.state_seq != prev_seq:
+            if core.state_seq != prev_seq or core.has_pending_trail_goal():
                 publish_status(now, force=True)
                 drain_goals()
             else:

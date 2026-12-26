@@ -536,6 +536,7 @@ class Stage2BridgeCore:
         self.last_issued_stamp_ns: int = 0
         self.last_shadow_stamp_ns: Optional[int] = None
         self.last_issued_target: Optional[Tuple[float, float, float]] = None
+        self._last_issued_shadow_ns: Optional[int] = None
         # One latest staged goal shadow (TASK-027.1 follow-up).  It is never
         # an issued goal/claim; it expires strictly at the source shadow's
         # original shadow_max_age_ns deadline or on any invalidating event.
@@ -621,6 +622,7 @@ class Stage2BridgeCore:
         self._last_coast_issued_stamp_ns = None
         self._coast_expected_stamp_ns = None
         self._coast_unacked_since_mono = None
+        self._last_issued_shadow_ns = None
 
     # ------------------------------------------------------------ outbox/IO
     def pop_outbound_goals(self) -> List[OutboundGoal]:
@@ -727,6 +729,7 @@ class Stage2BridgeCore:
     def _issue_goal(self, now_ns: int, shadow: ShadowGoal, norm: float) -> None:
         qx, qy, qz, qw = shadow.qx / norm, shadow.qy / norm, shadow.qz / norm, shadow.qw / norm
         yaw = _quat_yaw(qx, qy, qz, qw)
+        self._last_issued_shadow_ns = shadow.stamp_ns
         if self._can_send_hot_update():
             assert self.active_goal_key is not None
             assert self.active_issue_stamp_ns is not None
@@ -840,14 +843,19 @@ class Stage2BridgeCore:
         # Pair both delivery orders, including a pullback still in flight at
         # recapture. A future shadow waits for its own status, never the old path.
         p_cur = self.person_status or {}
-        if p_cur.get("state") == "COASTING_CORNER" or self._coast_expected_stamp_ns is not None:
-            if not self._can_send_hot_update():
-                return ["COAST_HOT_UPDATE_DISCONNECTED"]
+        must_pair = p_cur.get("state") == "COASTING_CORNER" or self._coast_expected_stamp_ns is not None
+        trail_update = (p_cur.get("state") == "FOLLOWING"
+                        and p_cur.get("trail_following_enabled") is True
+                        and self._can_send_hot_update())
+        if must_pair and not self._can_send_hot_update():
+            return ["COAST_HOT_UPDATE_DISCONNECTED"]
+        if must_pair or trail_update:
             stamp_ns = self._status_goal_stamp(p_cur)
             if stamp_ns is None or shadow.stamp_ns < stamp_ns - COAST_STAMP_TOL_NS:
                 return ["COAST_SHADOW_STAMP_MISMATCH"]
             if shadow.stamp_ns > stamp_ns + COAST_STAMP_TOL_NS:
                 return ["COAST_WAIT_STATUS"]
+        if must_pair:
             if (self._coast_expected_stamp_ns is not None
                     and shadow.stamp_ns < self._coast_expected_stamp_ns - COAST_STAMP_TOL_NS):
                 return ["COAST_SHADOW_STAMP_MISMATCH"]
@@ -991,6 +999,9 @@ class Stage2BridgeCore:
         if age < 0 or age > self.cfg.shadow_max_age_ns:
             self._reject("SHADOW_STALE")
             return False
+        if self.last_stop_stamp_ns is not None and shadow.stamp_ns <= self.last_stop_stamp_ns:
+            self._reject("SHADOW_BEFORE_STOP")
+            return False
         if self.last_shadow_stamp_ns is not None and shadow.stamp_ns <= self.last_shadow_stamp_ns:
             self._reject("SHADOW_STAMP_NOT_INCREASING")
             return False
@@ -1006,7 +1017,9 @@ class Stage2BridgeCore:
             self._issue_goal(now, shadow, norm)
             return True
         if all(reason in TRANSIENT_GOAL_SHADOW_REASONS for reason in reasons):
-            if reasons[0] == "COAST_WAIT_STATUS":
+            if (reasons[0] == "COAST_WAIT_STATUS"
+                    and ((self.person_status or {}).get("state") == "COASTING_CORNER"
+                         or self._coast_expected_stamp_ns is not None)):
                 self._expect_coast_goal(shadow.stamp_ns)
             self._stage_pending_shadow(now, shadow, norm, reasons[0])
             return False
@@ -1051,7 +1064,9 @@ class Stage2BridgeCore:
         since = self._coast_unacked_since_mono
         if (since is not None and self._has_claim()
                 and float(self._monotonic_fn()) - since > COAST_SYNC_TIMEOUT_S):
-            self._trigger_stop(now_ns, "COAST_GOAL_SYNC_LOST")
+            reason = ("SPACING_GOAL_SYNC_LOST" if _finite((self.person_status or {}).get("spacing_update_stamp_s"))
+                      else "COAST_GOAL_SYNC_LOST")
+            self._trigger_stop(now_ns, reason)
             return True
         return False
 
@@ -1096,6 +1111,18 @@ class Stage2BridgeCore:
             if stamp_ns is not None and (issued is None or stamp_ns > issued + COAST_STAMP_TOL_NS):
                 self._expect_coast_goal(stamp_ns)
 
+        # A forced spacing pullback uses the same bounded pairing timeout
+        # as a coast pullback. Normal streaming updates have no such timer.
+        spacing = p.get("spacing_update_stamp_s")
+        if self._has_claim() and _finite(spacing):
+            expected = int(round(float(spacing) * 1e9))
+            if (self._last_issued_shadow_ns is None
+                    or expected > self._last_issued_shadow_ns + COAST_STAMP_TOL_NS):
+                if not self._can_send_hot_update():
+                    self._trigger_stop(now, "SPACING_UPDATE_UNAVAILABLE")
+                    return
+                self._expect_coast_goal(expected)
+
         self._pending_shadow_on_person_status(now, p)
 
         if self.state in LATCHED_STATES or self.state in STOPPING_OR_FAULT:
@@ -1139,6 +1166,9 @@ class Stage2BridgeCore:
                 if self._distance_hold_stop_seq != seq:
                     self._distance_hold_stop_seq = seq
                     self._trigger_stop(now, "DISTANCE_HOLD")
+                    # This goal has been retired. A fresh observation after
+                    # the stop may legitimately select the same footprint.
+                    self.last_issued_target = None
                 return
             # Unknown/missing HOLD reason: fail closed, never guess.
             self._trigger_stop(now, "UNKNOWN_HOLD_REASON:" + str(reason))

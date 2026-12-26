@@ -1760,5 +1760,54 @@ class CornerCoastingBridgeTests(unittest.TestCase):
         self.assertEqual(core.pop_outbound_stops(), [])
 
 
+class TrailResumeTests(unittest.TestCase):
+    def test_continuity_spacing_update_order_and_loss(self):
+        for order in ("shadowFirst", "statusFirst", "lost"):
+            with self.subTest(order=order):
+                core, g, mono = CornerCoastingBridgeTests()._make_coast_owned(enabled=False)
+                t = T0 + 50_000_000
+                old = dict(pstatus(2), trail_following_enabled=True,
+                           last_goal_source_stamp_s=T0 / NS,
+                           trail_to_target_xy=[[0, 0], [1.5, 0]])
+                core.on_person_status(t, old)
+                current = dict(old, last_goal_source_stamp_s=t / NS, spacing_update_stamp_s=t / NS,
+                               trail_to_target_xy=[[0, 0], [0.7, 0], [1.2, 0]])
+                goal = shadow(t, x=1.2, y=0, stamp_ns=t)
+                if order == "shadowFirst":
+                    core.on_goal_shadow(t, goal)
+                    self.assertEqual(core.pop_outbound_hot_updates(), [])
+                core.on_person_status(t, current)
+                if order == "statusFirst":
+                    core.on_goal_shadow(t, goal)
+                mono[0] += 0.31
+                core.tick(t + 100_000_000)
+                hot = core.pop_outbound_hot_updates()
+                if order == "lost":
+                    self.assertEqual(len(core.pop_outbound_stops()), 1)
+                    self.assertEqual(hot, [])
+                else:
+                    self.assertEqual([u.poses for u in hot], [((0, 0), (0.7, 0), (1.2, 0))])
+                    self.assertEqual(core.pop_outbound_stops(), [])
+                self.assertEqual(core.pop_outbound_goals(), [])
+
+    def test_continuity_fresh_same_goal_after_distance_stop_only(self):
+        core, goal = make_owned()
+        core.on_person_status(T0 + 10_000_000, pstatus(2, "HOLD", "DISTANCE_HOLD"))
+        self.assertEqual(len(core.pop_outbound_stops()), 1)
+        core.on_execution_status(T0 + 60_000_000, exec_status(
+            source=goal.issue_stamp_ns, term="STOPPED"))
+        n = T0 + 200_000_000
+        core.tick(n)
+        core.on_person_status(n, pstatus(3))
+        core.on_controller_status(n, ctrl_status())
+        core.on_execution_status(n, exec_status())
+        self.assertFalse(core.on_goal_shadow(n, shadow(n, stamp_ns=T0 + 1)))
+        self.assertEqual(core.pop_outbound_goals(), [])
+        ok, resumed = issue_goal(core, n, stamp_ns=n)
+        self.assertTrue(ok, core.last_reject_reason)
+        self.assertGreater(resumed.issue_stamp_ns, goal.issue_stamp_ns)
+        self.assertEqual(core.state, pf.BRIDGE_PENDING_ACK)
+
+
 if __name__ == "__main__":
     unittest.main()
