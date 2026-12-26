@@ -371,6 +371,8 @@ class Stage2BridgeConfig:
     command_empty_max_age_ns: int = 300_000_000
     allow_elevated_speed_limit: bool = False
     follow_hot_update_enabled: bool = False
+    corner_coasting_enabled: bool = False
+    corner_coast_watchdog_s: float = 2.6
 
     def validate(self) -> None:
         for name in ("status_max_age_ns", "nav_status_max_age_ns", "shadow_max_age_ns",
@@ -383,6 +385,12 @@ class Stage2BridgeConfig:
             raise ValueError("invalid allow_elevated_speed_limit")
         if type(self.follow_hot_update_enabled) is not bool:
             raise ValueError("invalid follow_hot_update_enabled")
+        if type(self.corner_coasting_enabled) is not bool:
+            raise ValueError("invalid corner_coasting_enabled")
+        if (isinstance(self.corner_coast_watchdog_s, bool)
+                or not _finite(self.corner_coast_watchdog_s)
+                or self.corner_coast_watchdog_s <= 0.0):
+            raise ValueError("invalid corner_coast_watchdog_s")
         if (isinstance(self.handoff_grace_s, bool)
                 or not _finite(self.handoff_grace_s) or self.handoff_grace_s < 0.0):
             raise ValueError("invalid handoff_grace_s")
@@ -543,6 +551,7 @@ class Stage2BridgeCore:
         self._out_stops: List[OutboundStop] = []
         self._last_person_state_key: Optional[Tuple[object, ...]] = None
         self._distance_hold_stop_seq: Optional[int] = None
+        self._coast_started_mono: Optional[float] = None
         self._shutdown = False
 
     # ------------------------------------------------------------------ state
@@ -603,6 +612,7 @@ class Stage2BridgeCore:
         self.active_goal_source_seq = None
         self.follow_update_seq = 0
         self.previous_active_issue_stamp_ns = None
+        self._coast_started_mono = None
 
     # ------------------------------------------------------------ outbox/IO
     def pop_outbound_goals(self) -> List[OutboundGoal]:
@@ -655,8 +665,18 @@ class Stage2BridgeCore:
             return False
         p = self.person_status
         assert p is not None
-        return (p.get("state") == "FOLLOWING" and p.get("enabled") is True
-                and p.get("dry_run") is True and p.get("locked_id") is not None)
+        if not (p.get("enabled") is True and p.get("dry_run") is True and p.get("locked_id") is not None):
+            return False
+        st = p.get("state")
+        if st == "FOLLOWING":
+            return True
+        if (st == "COASTING_CORNER"
+                and self.cfg.corner_coasting_enabled is True
+                and self.state == BRIDGE_OWNED_ACTIVE):
+            if self._coast_started_mono is None:
+                return True
+            return (float(self._monotonic_fn()) - self._coast_started_mono) <= self.cfg.corner_coast_watchdog_s
+        return False
 
     def _can_send_hot_update(self) -> bool:
         return (self.cfg.follow_hot_update_enabled is True
@@ -982,9 +1002,21 @@ class Stage2BridgeCore:
         st = p["state"]
         reason = p["state_reason"]
         seq = p["state_seq"]
+        if st != "COASTING_CORNER":
+            self._coast_started_mono = None
         if st == "FOLLOWING":
             if not (p["enabled"] is True and p["dry_run"] is True and p["locked_id"] is not None):
                 self._trigger_stop(now, "FOLLOWING_STATUS_INVALID")
+            return
+        if st == "COASTING_CORNER" and self.cfg.corner_coasting_enabled is True:
+            if not (p["enabled"] is True and p["dry_run"] is True and p["locked_id"] is not None):
+                self._trigger_stop(now, "COASTING_STATUS_INVALID")
+                return
+            mono_now = float(self._monotonic_fn())
+            if self._coast_started_mono is None:
+                self._coast_started_mono = mono_now
+            elif (mono_now - self._coast_started_mono) > self.cfg.corner_coast_watchdog_s:
+                self._trigger_stop(now, "CORNER_COAST_WATCHDOG_TIMEOUT")
             return
         if st == "HOLD":
             if reason in NO_STOP_HOLD_REASONS:
@@ -1300,6 +1332,11 @@ class Stage2BridgeCore:
             if not self._nav_streams_fresh(now):
                 self._trigger_stop(now, "NAV_STATUS_STALE")
                 return
+            if (self.cfg.corner_coasting_enabled is True
+                    and self._coast_started_mono is not None
+                    and (float(self._monotonic_fn()) - self._coast_started_mono) > self.cfg.corner_coast_watchdog_s):
+                self._trigger_stop(now, "CORNER_COAST_WATCHDOG_TIMEOUT")
+                return
             # Do not wait for the next callback if the latest person status
             # already says this is not a valid following state.
             if not self._valid_following_status(now):
@@ -1357,6 +1394,10 @@ class Stage2BridgeCore:
             "issued_hot_update_count": int(self.issued_hot_update_count),
             "follow_hot_update_enabled": bool(self.cfg.follow_hot_update_enabled),
             "hot_update_connected": bool(self.hot_update_connected),
+            "corner_coasting_enabled": bool(self.cfg.corner_coasting_enabled),
+            "corner_coast_active": (self._coast_started_mono is not None),
+            "corner_coast_elapsed_s": (round(max(0.0, float(self._monotonic_fn()) - self._coast_started_mono), 3)
+                                       if self._coast_started_mono is not None else 0.0),
             "active_goal_source_seq": self.active_goal_source_seq,
             "follow_update_seq": int(self.follow_update_seq),
             "stop_sent_count": int(self.stop_sent_count),
@@ -1466,6 +1507,7 @@ def main() -> None:
     session_path = str(rospy.get_param("~low_speed_session_file", DEFAULT_SESSION_PATH))
     raw_allow_elevated = rospy.get_param("~allow_elevated_speed_limit", False)
     raw_hot_update = rospy.get_param("~follow_hot_update_enabled", False)
+    raw_corner_coast = rospy.get_param("~corner_coasting_enabled", False)
     try:
         cfg = Stage2BridgeConfig(
             speed_limit_mps=float(rospy.get_param("~speed_limit_mps", SAFE_SPEED_LIMIT_MPS)),
@@ -1474,6 +1516,8 @@ def main() -> None:
             handoff_grace_s=float(rospy.get_param("~handoff_grace_s", 1.0)),
             allow_elevated_speed_limit=raw_allow_elevated,
             follow_hot_update_enabled=raw_hot_update,
+            corner_coasting_enabled=raw_corner_coast,
+            corner_coast_watchdog_s=float(rospy.get_param("~corner_coast_watchdog_s", 2.6)),
         )
         cfg.validate()
     except Exception as exc:

@@ -48,6 +48,7 @@ ARMED = "ARMED"
 ENROLLED = "ENROLLED"
 FOLLOWING = "FOLLOWING"
 HOLD = "HOLD"
+COASTING_CORNER = "COASTING_CORNER"
 CANCEL_MANUAL = "CANCEL_MANUAL"
 CANCEL_TOO_CLOSE = "CANCEL_TOO_CLOSE"
 CANCEL_LOST = "CANCEL_LOST"
@@ -55,7 +56,7 @@ CANCEL_AMBIGUOUS = "CANCEL_AMBIGUOUS"
 CANCEL_FAR = "CANCEL_FAR"
 CANCEL_STALE = "CANCEL_STALE"
 CANCEL_BLOCKED = "CANCEL_BLOCKED"
-LOCKED_STATES = (ENROLLED, FOLLOWING, HOLD)
+LOCKED_STATES = (ENROLLED, FOLLOWING, HOLD, COASTING_CORNER)
 CANCEL_STATES = (
     CANCEL_MANUAL,
     CANCEL_TOO_CLOSE,
@@ -152,6 +153,21 @@ class PersonFollowConfig:
     trail_behind_robot_margin_m: float = 0.40
     trail_max_length_m: float = 6.0
 
+    # TASK-032 (PROP-005 Stage C): bounded corner coasting & controlled re-capture.
+    # Both default False so all phase-1/A/B tests and default behavior are unchanged.
+    corner_coasting_enabled: bool = False
+    corner_coast_enter_s: float = 0.25
+    corner_edge_bearing_deg: float = 20.0
+    corner_min_trail_ahead_m: float = 0.35
+    corner_coast_max_duration_s: float = 2.5
+    corner_coast_max_dist_m: float = 1.4
+    corner_coast_end_tol_m: float = 0.35
+    coast_spatial_reacquire_enabled: bool = False
+    coast_reacquire_confirm_frames: int = 3
+    coast_reacquire_min_span_s: float = 0.15
+    coast_reacquire_ambiguity_radius_m: float = 1.5
+    coast_oncoming_speed_mps: float = 0.35
+
     # Status publication (node layer uses this; core ignores it).
     status_period_s: float = 0.2
 
@@ -215,6 +231,22 @@ class PersonFollowConfig:
             raise ValueError("invalid trail_flyer_confirm_frames")
         if self.trail_following_enabled is True and self.goal_offset_m < self.too_close_m:
             raise ValueError("trail_following_enabled requires goal_offset_m >= too_close_m")
+        if self.corner_coasting_enabled is not True and self.corner_coasting_enabled is not False:
+            raise ValueError("invalid corner_coasting_enabled")
+        if self.coast_spatial_reacquire_enabled is not True and self.coast_spatial_reacquire_enabled is not False:
+            raise ValueError("invalid coast_spatial_reacquire_enabled")
+        for name in (
+            "corner_coast_enter_s", "corner_edge_bearing_deg", "corner_min_trail_ahead_m",
+            "corner_coast_max_duration_s", "corner_coast_max_dist_m", "corner_coast_end_tol_m",
+            "coast_reacquire_min_span_s", "coast_reacquire_ambiguity_radius_m",
+            "coast_oncoming_speed_mps",
+        ):
+            if not _finite(getattr(self, name)) or float(getattr(self, name)) <= 0.0:
+                raise ValueError("invalid %s" % name)
+        if (isinstance(self.coast_reacquire_confirm_frames, bool)
+                or not isinstance(self.coast_reacquire_confirm_frames, int)
+                or self.coast_reacquire_confirm_frames < 2):
+            raise ValueError("invalid coast_reacquire_confirm_frames")
 
 
 @dataclass(frozen=True)
@@ -437,6 +469,20 @@ class PersonFollowCore:
         self.trail_odom_reset_count = 0
         self.trail_loop_prune_count = 0
 
+        # Bounded corner coasting state (TASK-032 Stage C).
+        self._last_target_body_xy: Optional[Tuple[float, float]] = None
+        self._coast_start_s: Optional[float] = None
+        self._coast_start_odom: Optional[Tuple[float, float]] = None
+        self._coast_trail: List[TrailPoint] = []
+        self._coast_tail_dir: Optional[Tuple[float, float]] = None
+        self._coast_reacquire_id: Optional[int] = None
+        self._coast_reacquire_hist: List[Tuple[float, float, float]] = []
+        self._coast_last_dist_m: float = 0.0
+        self.corner_coast_enter_count = 0
+        self.corner_recapture_same_id_count = 0
+        self.corner_recapture_cross_id_count = 0
+        self.corner_oncoming_reject_count = 0
+
     # ------------------------------------------------------------------ state
     def _set_state(self, state: str, reason: str, now_s: float) -> None:
         if state != self.state or reason != self.state_reason:
@@ -463,6 +509,17 @@ class PersonFollowCore:
         self._last_obs_map = None
         self._trail_to_target_xy = []
         self.goal_selection_mode = None
+        self._last_target_body_xy = None
+        self._clear_coast()
+
+    def _clear_coast(self) -> None:
+        self._coast_start_s = None
+        self._coast_start_odom = None
+        self._coast_trail.clear()
+        self._coast_tail_dir = None
+        self._coast_reacquire_id = None
+        self._coast_reacquire_hist.clear()
+        self._coast_last_dist_m = 0.0
 
     def _cancel(self, state: str, reason: str, now_s: float) -> None:
         if state not in CANCEL_STATES:
@@ -703,8 +760,18 @@ class PersonFollowCore:
                 if p.object_id == self.locked_id:
                     target = p
                     break
+            if self.state == COASTING_CORNER:
+                if target is not None:
+                    self._clear_coast()
+                    self.corner_recapture_same_id_count += 1
+                    self._missing_since_now_s = None
+                    self._lost_counterfactual_since_now_s = None
+                    self._evaluate_target(target, valid_people, stamp, now_s)
+                    return
+                self._step_corner_coast(valid_people, stamp, now_s)
+                return
             if target is None:
-                self._on_missing(now_s)
+                self._on_missing(now_s, valid_people=valid_people, stamp_s=stamp)
                 return
             # Found the locked target again before confirmation: not lost.
             self._missing_since_now_s = None
@@ -723,12 +790,21 @@ class PersonFollowCore:
             self._set_state(ARMED, "WAITING_FOR_FRESH_FRAME", now_s)
         # IDLE / CANCEL_* stay latched.
 
-    def _on_missing(self, now_s: float) -> None:
+    def _on_missing(self, now_s: float,
+                    valid_people: Sequence[PersonObservation] = (),
+                    stamp_s: Optional[float] = None) -> None:
         # A missing locked target invalidates any deferred frame immediately.
         self._pending_eval = None
         if self._missing_since_now_s is None:
             self._missing_since_now_s = float(now_s)
         ms = float(now_s) - self._missing_since_now_s
+        if (self.cfg.corner_coasting_enabled is True
+                and self.cfg.trail_following_enabled is True
+                and self.state != COASTING_CORNER
+                and ms >= self.cfg.corner_coast_enter_s
+                and stamp_s is not None):
+            if self._try_enter_corner_coast(valid_people, stamp_s, now_s):
+                return
         if ms >= self.cfg.lost_timeout_s:
             missing_since = self._missing_since_now_s
             self._cancel(CANCEL_LOST, "TARGET_MISSING_GE_LOST_TIMEOUT", now_s)
@@ -737,6 +813,243 @@ class PersonFollowCore:
                 self._lost_counterfactual_since_now_s = missing_since
             return
         self._set_state(HOLD, "LOST_PENDING", now_s)
+
+    def _latest_fresh_odom(self, stamp_s: float, now_s: float) -> Optional[Tuple[float, float, float]]:
+        sample = self._interpolate_odom(stamp_s)
+        if sample is not None:
+            return (sample.x_m, sample.y_m, sample.yaw_rad)
+        if self._odom_history:
+            last = self._odom_history[-1]
+            if (float(now_s) - last.stamp_s) <= self.cfg.odom_stale_timeout_s:
+                return (last.x_m, last.y_m, last.yaw_rad)
+        return None
+
+    def _compute_trail_tail_dir(self, trail: Sequence[TrailPoint]) -> Optional[Tuple[float, float]]:
+        if len(trail) < 2:
+            return None
+        end = trail[-1]
+        for i in range(len(trail) - 2, -1, -1):
+            dx = end.x_m - trail[i].x_m
+            dy = end.y_m - trail[i].y_m
+            n = math.hypot(dx, dy)
+            if n >= 0.25 or i == 0:
+                if n > 1e-6:
+                    return (dx / n, dy / n)
+        return None
+
+    def _select_coast_target(self, rx: float, ry: float) -> Optional[Tuple[float, float, float, List[List[float]]]]:
+        """Pick a collision-free target strictly on the frozen breadcrumb trail (zero extrapolation)."""
+        if len(self._coast_trail) < 2 or self._coast_start_odom is None:
+            return None
+        srx, sry = self._coast_start_odom
+        tail = self._coast_trail[-1]
+        if math.hypot(tail.x_m - rx, tail.y_m - ry) <= self.cfg.corner_coast_end_tol_m:
+            return None
+        # Walk backwards from frozen trail tail to find farthest clear point
+        # within corner_coast_max_dist_m of the coast start pose (zero extrapolation).
+        for idx in range(len(self._coast_trail) - 1, -1, -1):
+            pt = self._coast_trail[idx]
+            if math.hypot(pt.x_m - srx, pt.y_m - sry) > self.cfg.corner_coast_max_dist_m:
+                continue
+            d_rob = math.hypot(pt.x_m - rx, pt.y_m - ry)
+            if d_rob < max(0.25, self.cfg.min_goal_from_robot_m):
+                continue
+            clr = self._clearance(pt.x_m, pt.y_m)
+            if clr is not None and clr >= self.cfg.min_clearance_m:
+                self.map_clearance_m = clr
+                yaw = math.atan2(pt.y_m - ry, pt.x_m - rx)
+                if idx > 0:
+                    prev = self._coast_trail[max(0, idx - 2)]
+                    if math.hypot(pt.x_m - prev.x_m, pt.y_m - prev.y_m) > 1e-3:
+                        yaw = math.atan2(pt.y_m - prev.y_m, pt.x_m - prev.x_m)
+                poly: List[List[float]] = [[round(rx, 3), round(ry, 3)]]
+                for k in range(idx + 1):
+                    p = self._coast_trail[k]
+                    if math.hypot(p.x_m - poly[-1][0], p.y_m - poly[-1][1]) >= 0.05:
+                        poly.append([round(p.x_m, 3), round(p.y_m, 3)])
+                if math.hypot(pt.x_m - poly[-1][0], pt.y_m - poly[-1][1]) >= 0.02:
+                    poly.append([round(pt.x_m, 3), round(pt.y_m, 3)])
+                return (pt.x_m, pt.y_m, yaw, poly)
+        # If the entire frozen trail lies > corner_coast_max_dist_m ahead of the
+        # coast start pose (person turned corner while 1.5-2.5 m ahead), clamp
+        # strictly along the entry segment (srx, sry) -> first trail point
+        # (never extrapolating beyond the frozen trail).
+        p0 = self._coast_trail[0]
+        d0 = math.hypot(p0.x_m - srx, p0.y_m - sry)
+        if d0 > self.cfg.corner_coast_max_dist_m:
+            ratio = self.cfg.corner_coast_max_dist_m / d0
+            cx = srx + (p0.x_m - srx) * ratio
+            cy = sry + (p0.y_m - sry) * ratio
+            if math.hypot(cx - rx, cy - ry) >= max(0.25, self.cfg.min_goal_from_robot_m):
+                clr = self._clearance(cx, cy)
+                if clr is not None and clr >= self.cfg.min_clearance_m:
+                    self.map_clearance_m = clr
+                    yaw = math.atan2(p0.y_m - ry, p0.x_m - rx)
+                    poly = [[round(rx, 3), round(ry, 3)], [round(cx, 3), round(cy, 3)]]
+                    return (cx, cy, yaw, poly)
+        return None
+
+    def _maybe_emit_goal(self, tx: float, ty: float, yaw: float,
+                         msg_stamp_s: float, rx: float, ry: float) -> bool:
+        if math.hypot(tx - rx, ty - ry) < self.cfg.min_goal_from_robot_m:
+            return False
+        last = self.last_goal
+        if last is None:
+            issue = True
+        else:
+            disp = math.hypot(tx - last.x_m, ty - last.y_m)
+            dt = float(msg_stamp_s) - float(self.last_goal_stamp_s if self.last_goal_stamp_s is not None else msg_stamp_s)
+            issue = (disp >= self.cfg.goal_min_displacement_m and dt >= self.cfg.goal_min_interval_s)
+        if not issue:
+            return False
+        tid = int(self.locked_id) if self.locked_id is not None else 0
+        shadow = GoalShadow(stamp_s=float(msg_stamp_s), x_m=float(tx), y_m=float(ty),
+                            yaw_rad=float(yaw), target_id=tid,
+                            seq=self.would_be_goal_count + 1)
+        self._goals.append(shadow)
+        self.last_goal = shadow
+        self.last_goal_stamp_s = float(msg_stamp_s)
+        self.would_be_goal_count += 1
+        if self.would_be_goal_count > 1:
+            self.would_be_supersede_count += 1
+        return True
+
+    def _try_enter_corner_coast(self, valid_people: Sequence[PersonObservation],
+                                stamp_s: float, now_s: float) -> bool:
+        # 1) Must be left/right FOV edge exit (never center occlusion/wall).
+        if self._last_target_body_xy is None:
+            return False
+        bx, by = self._last_target_body_xy
+        if abs(math.atan2(by, bx)) < math.radians(self.cfg.corner_edge_bearing_deg):
+            return False
+        # 2) Must have no ambiguous people present at entry and valid map/odom.
+        if len(valid_people) > 0:
+            return False
+        if self._map_ready(now_s) is not None:
+            return False
+        pose = self._latest_fresh_odom(stamp_s, now_s)
+        if pose is None:
+            return False
+        rx, ry, _ = pose
+        if len(self._trail) < 2:
+            return False
+        # 3) Must have sufficient real trail ahead of the robot.
+        if math.hypot(self._trail[-1].x_m - rx, self._trail[-1].y_m - ry) < self.cfg.corner_min_trail_ahead_m:
+            return False
+        # Non-stacking start time: measured from initial disappearance.
+        self._coast_start_s = float(self._missing_since_now_s if self._missing_since_now_s is not None else now_s)
+        self._coast_start_odom = (rx, ry)
+        self._coast_trail = list(self._trail)
+        self._coast_tail_dir = self._compute_trail_tail_dir(self._coast_trail)
+        self._coast_reacquire_id = None
+        self._coast_reacquire_hist.clear()
+        self._coast_last_dist_m = 0.0
+        pick = self._select_coast_target(rx, ry)
+        if pick is None:
+            self._clear_coast()
+            return False
+        tx, ty, yaw, poly = pick
+        self.corner_coast_enter_count += 1
+        self.goal_selection_mode = "corner_coast"
+        self._trail_to_target_xy = poly
+        self._set_state(COASTING_CORNER, "CORNER_TRAIL_COASTING", now_s)
+        self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry)
+        return True
+
+    def _step_corner_coast(self, valid_people: Sequence[PersonObservation],
+                           stamp_s: float, now_s: float) -> None:
+        if self._coast_start_s is None or self._coast_start_odom is None or not self._coast_trail:
+            self._cancel(CANCEL_LOST, "CORNER_COAST_STATE_INVALID", now_s)
+            return
+        elapsed = float(now_s) - self._coast_start_s
+        if elapsed > self.cfg.corner_coast_max_duration_s:
+            self._record_outcome("CANCEL_LOST_CORNER_TIMEOUT")
+            self._cancel(CANCEL_LOST, "CORNER_COAST_TIMEOUT", now_s)
+            return
+        map_err = self._map_ready(now_s)
+        if map_err is not None:
+            self._cancel(CANCEL_STALE, map_err, now_s)
+            return
+        pose = self._latest_fresh_odom(stamp_s, now_s)
+        if pose is None:
+            self._cancel(CANCEL_STALE, "ODOM_STALE", now_s)
+            return
+        rx, ry, ryaw = pose
+        srx, sry = self._coast_start_odom
+        dist_traveled = math.hypot(rx - srx, ry - sry)
+        self._coast_last_dist_m = dist_traveled
+        if dist_traveled > self.cfg.corner_coast_max_dist_m:
+            self._record_outcome("CANCEL_LOST_CORNER_MAX_DIST")
+            self._cancel(CANCEL_LOST, "CORNER_COAST_MAX_DIST", now_s)
+            return
+
+        # Controlled cross-ID spatial re-capture (default OFF).
+        if self.cfg.coast_spatial_reacquire_enabled is True and valid_people:
+            c, s = math.cos(ryaw), math.sin(ryaw)
+            tail = self._coast_trail[-1]
+            mapped = []
+            for p in valid_people:
+                mx = rx + c * p.x_m - s * p.y_m
+                my = ry + s * p.x_m + c * p.y_m
+                mapped.append((p, mx, my, math.hypot(mx - tail.x_m, my - tail.y_m)))
+            # Multiple people near the corner exit -> immediate CANCEL_AMBIGUOUS.
+            if len(mapped) >= 2:
+                if any(d_tail <= self.cfg.coast_reacquire_ambiguity_radius_m for _, _, _, d_tail in mapped):
+                    self._record_outcome("CANCEL_AMBIGUOUS_CORNER")
+                    self._cancel(CANCEL_AMBIGUOUS, "CORNER_COAST_AMBIGUOUS", now_s)
+                    return
+                self._coast_reacquire_id = None
+                self._coast_reacquire_hist.clear()
+            else:
+                cand, mx, my, d_tail = mapped[0]
+                dt_lost = max(0.0, elapsed)
+                r_gate = min(1.0, 0.40 + 0.50 * dt_lost)
+                if d_tail <= r_gate:
+                    if self._coast_reacquire_id != cand.object_id:
+                        self._coast_reacquire_id = int(cand.object_id)
+                        self._coast_reacquire_hist = [(float(stamp_s), mx, my)]
+                    else:
+                        self._coast_reacquire_hist.append((float(stamp_s), mx, my))
+                    if len(self._coast_reacquire_hist) >= self.cfg.coast_reacquire_confirm_frames:
+                        t0, x0, y0 = self._coast_reacquire_hist[0]
+                        t1, x1, y1 = self._coast_reacquire_hist[-1]
+                        span = t1 - t0
+                        if span >= self.cfg.coast_reacquire_min_span_s:
+                            vx = (x1 - x0) / span
+                            vy = (y1 - y0) / span
+                            to_rob_x, to_rob_y = rx - x1, ry - y1
+                            to_rob_n = max(math.hypot(to_rob_x, to_rob_y), 1e-6)
+                            v_toward_robot = (vx * to_rob_x + vy * to_rob_y) / to_rob_n
+                            v_along_tail = 0.0
+                            if self._coast_tail_dir is not None:
+                                v_along_tail = vx * self._coast_tail_dir[0] + vy * self._coast_tail_dir[1]
+                            if v_toward_robot > self.cfg.coast_oncoming_speed_mps and v_along_tail < -0.15:
+                                # Reject oncoming passerby walking toward the robot!
+                                self.corner_oncoming_reject_count += 1
+                                self._coast_reacquire_id = None
+                                self._coast_reacquire_hist.clear()
+                            else:
+                                self.locked_id = int(cand.object_id)
+                                self._clear_coast()
+                                self.corner_recapture_cross_id_count += 1
+                                self._missing_since_now_s = None
+                                self._lost_counterfactual_since_now_s = None
+                                self._evaluate_target(cand, valid_people, stamp_s, now_s)
+                                return
+                else:
+                    self._coast_reacquire_id = None
+                    self._coast_reacquire_hist.clear()
+
+        pick = self._select_coast_target(rx, ry)
+        if pick is None:
+            self._record_outcome("CANCEL_LOST_CORNER_EXHAUSTED")
+            self._cancel(CANCEL_LOST, "CORNER_COAST_TRAIL_EXHAUSTED", now_s)
+            return
+        tx, ty, yaw, poly = pick
+        self.goal_selection_mode = "corner_coast"
+        self._trail_to_target_xy = poly
+        self._set_state(COASTING_CORNER, "CORNER_TRAIL_COASTING", now_s)
+        self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry)
 
     def tick(self, now_s: float) -> None:
         """Timer-driven checks that must work even when callbacks stop."""
@@ -763,7 +1076,13 @@ class PersonFollowCore:
             if age > self.cfg.frame_max_age_s or age < -1e-6:
                 self._cancel(CANCEL_STALE, "TRACK_FRAME_TIMEOUT", now)
                 return
-            if self._missing_since_now_s is not None and (now - self._missing_since_now_s) >= self.cfg.lost_timeout_s:
+            if self.state == COASTING_CORNER:
+                if (self._coast_start_s is None
+                        or (now - self._coast_start_s) > self.cfg.corner_coast_max_duration_s):
+                    self._record_outcome("CANCEL_LOST_CORNER_TIMEOUT")
+                    self._cancel(CANCEL_LOST, "CORNER_COAST_TIMEOUT", now)
+                    return
+            elif self._missing_since_now_s is not None and (now - self._missing_since_now_s) >= self.cfg.lost_timeout_s:
                 self._on_missing(now)
                 return
             if (self.state == HOLD and self.state_reason == "ODOM_BRACKET_INVALID"
@@ -857,6 +1176,7 @@ class PersonFollowCore:
             self._cancel(CANCEL_STALE, "NONFINITE_TARGET_DISTANCE", now_s)
             return
         self.d_person_m = d
+        self._last_target_body_xy = (float(target.x_m), float(target.y_m))
         if d < self.cfg.too_close_m:
             self._record_outcome("CANCEL_TOO_CLOSE")
             self._cancel(CANCEL_TOO_CLOSE, "DISTANCE_BELOW_TOO_CLOSE", now_s)
@@ -1371,6 +1691,17 @@ class PersonFollowCore:
             "trail_loop_prune_count": int(self.trail_loop_prune_count),
             "trail_polyline_xy": [[round(p.x_m, 3), round(p.y_m, 3)] for p in self._trail],
             "trail_to_target_xy": [list(pt) for pt in self._trail_to_target_xy],
+            "corner_coasting_enabled": bool(self.cfg.corner_coasting_enabled),
+            "coast_spatial_reacquire_enabled": bool(self.cfg.coast_spatial_reacquire_enabled),
+            "coasting_active": (self.state == COASTING_CORNER),
+            "coasting_elapsed_s": (round(max(0.0, float(now_s) - self._coast_start_s), 3)
+                                   if (self.state == COASTING_CORNER and self._coast_start_s is not None and now_s is not None)
+                                   else 0.0),
+            "coasting_dist_m": round(self._coast_last_dist_m, 3),
+            "corner_coast_enter_count": int(self.corner_coast_enter_count),
+            "corner_recapture_same_id_count": int(self.corner_recapture_same_id_count),
+            "corner_recapture_cross_id_count": int(self.corner_recapture_cross_id_count),
+            "corner_oncoming_reject_count": int(self.corner_oncoming_reject_count),
             "trigger_name": str(getattr(self.trigger, "name", type(self.trigger).__name__)),
             "trigger_is_placeholder": isinstance(self.trigger, FrontZoneStandTrigger),
         }
@@ -1410,6 +1741,14 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
     raw_trail = rospy.get_param("~trail_following_enabled", False)
     if raw_trail is not True and raw_trail is not False:
         rospy.logfatal("person_follow_goal_node: ~trail_following_enabled must be a bool; refusing to start.")
+        return None
+    raw_corner_coast = rospy.get_param("~corner_coasting_enabled", False)
+    if raw_corner_coast is not True and raw_corner_coast is not False:
+        rospy.logfatal("person_follow_goal_node: ~corner_coasting_enabled must be a bool; refusing to start.")
+        return None
+    raw_coast_reacq = rospy.get_param("~coast_spatial_reacquire_enabled", False)
+    if raw_coast_reacq is not True and raw_coast_reacq is not False:
+        rospy.logfatal("person_follow_goal_node: ~coast_spatial_reacquire_enabled must be a bool; refusing to start.")
         return None
     cfg = PersonFollowConfig(
         enabled=(raw_enabled is True),
@@ -1454,6 +1793,18 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
         trail_loop_prune_radius_m=_get_float_param("~trail_loop_prune_radius_m", 0.35),
         trail_behind_robot_margin_m=_get_float_param("~trail_behind_robot_margin_m", 0.40),
         trail_max_length_m=_get_float_param("~trail_max_length_m", 6.0),
+        corner_coasting_enabled=(raw_corner_coast is True),
+        corner_coast_enter_s=_get_float_param("~corner_coast_enter_s", 0.25),
+        corner_edge_bearing_deg=_get_float_param("~corner_edge_bearing_deg", 20.0),
+        corner_min_trail_ahead_m=_get_float_param("~corner_min_trail_ahead_m", 0.35),
+        corner_coast_max_duration_s=_get_float_param("~corner_coast_max_duration_s", 2.5),
+        corner_coast_max_dist_m=_get_float_param("~corner_coast_max_dist_m", 1.4),
+        corner_coast_end_tol_m=_get_float_param("~corner_coast_end_tol_m", 0.35),
+        coast_spatial_reacquire_enabled=(raw_coast_reacq is True),
+        coast_reacquire_confirm_frames=int(rospy.get_param("~coast_reacquire_confirm_frames", 3)),
+        coast_reacquire_min_span_s=_get_float_param("~coast_reacquire_min_span_s", 0.15),
+        coast_reacquire_ambiguity_radius_m=_get_float_param("~coast_reacquire_ambiguity_radius_m", 1.5),
+        coast_oncoming_speed_mps=_get_float_param("~coast_oncoming_speed_mps", 0.35),
         status_period_s=_get_float_param("~status_period_s", 0.2),
     )
     cfg.validate()

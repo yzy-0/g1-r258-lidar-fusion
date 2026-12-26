@@ -1189,5 +1189,133 @@ class HardeningTests(unittest.TestCase):
         self.assertGreaterEqual(len(sim.core.pop_shadow_goals()), 1)
 
 
+class CornerCoastingTests(unittest.TestCase):
+    """TASK-032 (PROP-005 Stage C): bounded corner coasting & anti-oncoming re-capture."""
+
+    def _walk_corner_trail(self, *, spatial_reacq=False, corner_enabled=True):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.25, goal_min_interval_s=0.1,
+            lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            trail_following_enabled=True,
+            corner_coasting_enabled=corner_enabled,
+            coast_spatial_reacquire_enabled=spatial_reacq,
+        )
+        enroll(sim, x=1.5)
+        # Walk forward along +X, then turn left (+Y) until bearing > 25 deg.
+        t = 101.2
+        for px, py in ((1.6, 0.0), (1.8, 0.1), (1.9, 0.35), (1.9, 0.70), (1.9, 1.05), (1.9, 1.35)):
+            sim.feed(t, [obs(1, px, py)])
+            t += 0.20
+        sim.core.pop_shadow_goals()
+        return sim, t
+
+    def test_default_disabled_and_center_loss_never_coasts(self):
+        # 1) Default corner_coasting_enabled=False -> stays LOST_PENDING, never COASTING_CORNER.
+        sim_off, t = self._walk_corner_trail(corner_enabled=False)
+        sim_off.feed(t, [])
+        sim_off.feed(t + 0.30, [])
+        self.assertEqual(sim_off.core.state, pf.HOLD)
+        self.assertEqual(sim_off.core.state_reason, "LOST_PENDING")
+        self.assertEqual(sim_off.core.corner_coast_enter_count, 0)
+
+        # 2) Enabled, but person disappears straight ahead (bearing 0 deg < 20 deg) -> NO coast!
+        sim_ctr = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            trail_following_enabled=True, corner_coasting_enabled=True,
+        )
+        enroll(sim_ctr, x=1.6)
+        t2 = 101.2
+        for x in (1.8, 2.0, 2.2, 2.4):
+            sim_ctr.feed(t2, [obs(1, x, 0.0)])
+            t2 += 0.2
+        sim_ctr.feed(t2, [])
+        sim_ctr.feed(t2 + 0.30, [])
+        self.assertEqual(sim_ctr.core.state, pf.HOLD)
+        self.assertEqual(sim_ctr.core.state_reason, "LOST_PENDING")
+        self.assertEqual(sim_ctr.core.corner_coast_enter_count, 0)
+
+    def test_edge_exit_enters_coast_non_stacking_and_hard_timeout_cancels(self):
+        sim, t = self._walk_corner_trail(corner_enabled=True)
+        # Missing at t -> LOST_PENDING; at t+0.26 (>= 0.25 s) -> COASTING_CORNER (replaces 1.5 s wait).
+        sim.feed(t, [])
+        self.assertEqual(sim.core.state, pf.HOLD)
+        sim.feed(t + 0.26, [])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        self.assertEqual(sim.core.state_reason, "CORNER_TRAIL_COASTING")
+        self.assertEqual(sim.core.corner_coast_enter_count, 1)
+        # Target must lie strictly on frozen trail (zero extrapolation beyond (1.9, 1.35)).
+        goals = sim.core.pop_shadow_goals()
+        self.assertGreaterEqual(len(goals), 1)
+        self.assertLessEqual(goals[-1].x_m, 1.91)
+        self.assertLessEqual(goals[-1].y_m, 1.36)
+        # Non-stacking hard duration budget: measured from initial loss `t`, NOT t+0.26!
+        # Feed frames up to t + 2.40 -> still coasting; at t + 2.55 (> 2.5 s from t) -> CANCEL_LOST!
+        cur = t + 0.45
+        while cur <= t + 2.40:
+            sim.feed(cur, [])
+            self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+            cur += 0.20
+        sim.feed(t + 2.55, [])
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        self.assertEqual(sim.core.state_reason, "CORNER_COAST_TIMEOUT")
+
+    def test_coast_max_distance_cancels_lost(self):
+        sim, t = self._walk_corner_trail(corner_enabled=True)
+        sim.feed(t, [])
+        sim.feed(t + 0.26, [])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        # Advance robot > 1.4 m from coast start (0,0) -> hard CANCEL_LOST(CORNER_COAST_MAX_DIST).
+        sim.add_odom_to(t + 0.45, x=1.45, y=0.0)
+        sim.core.on_map_cloud(t + 0.45, "map", FAR_MAP)
+        sim.core.on_tracks([], "base_link", t + 0.45, t + 0.45)
+        self.assertEqual(sim.core.state, pf.CANCEL_LOST)
+        self.assertEqual(sim.core.state_reason, "CORNER_COAST_MAX_DIST")
+
+    def test_same_id_recapture_resumes_following(self):
+        sim, t = self._walk_corner_trail(corner_enabled=True)
+        sim.feed(t, [])
+        sim.feed(t + 0.26, [])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        # Original locked_id=1 reappears -> immediately resumes FOLLOWING.
+        sim.feed(t + 0.45, [obs(1, 1.9, 1.4)])
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.corner_recapture_same_id_count, 1)
+
+    def test_cross_id_recapture_rejects_oncoming_passerby_and_ambiguity_but_accepts_same_dir(self):
+        # 1) Oncoming passerby walking toward robot opposite to trail tail (+Y) is REJECTED!
+        sim, t = self._walk_corner_trail(spatial_reacq=True)
+        sim.feed(t, [])
+        sim.feed(t + 0.26, [])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        # Trail tail is (1.9, 1.35) with tangent ~+Y. Passerby ID=99 walks toward robot
+        # from (1.9, 1.55) -> (1.6, 1.35) -> (1.3, 1.15) (toward robot > 0.35 m/s & -Y!).
+        sim.feed(t + 0.40, [obs(99, 1.9, 1.55)])
+        sim.feed(t + 0.50, [obs(99, 1.6, 1.35)])
+        sim.feed(t + 0.60, [obs(99, 1.3, 1.15)])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        self.assertEqual(sim.core.locked_id, 1)
+        self.assertGreaterEqual(sim.core.corner_oncoming_reject_count, 1)
+        self.assertEqual(sim.core.corner_recapture_cross_id_count, 0)
+
+        # 2) Two people near corner exit -> immediate CANCEL_AMBIGUOUS!
+        sim.feed(t + 0.70, [obs(99, 1.8, 1.3), obs(100, 2.0, 1.4)])
+        self.assertEqual(sim.core.state, pf.CANCEL_AMBIGUOUS)
+        self.assertEqual(sim.core.state_reason, "CORNER_COAST_AMBIGUOUS")
+
+        # 3) Exclusive single person continuing in same (+Y) direction for 3 frames -> RECAPTURED!
+        sim2, t2 = self._walk_corner_trail(spatial_reacq=True)
+        sim2.feed(t2, [])
+        sim2.feed(t2 + 0.26, [])
+        self.assertEqual(sim2.core.state, pf.COASTING_CORNER)
+        sim2.feed(t2 + 0.40, [obs(88, 1.9, 1.40)])
+        sim2.feed(t2 + 0.50, [obs(88, 1.9, 1.50)])
+        sim2.feed(t2 + 0.60, [obs(88, 1.9, 1.60)])
+        self.assertEqual(sim2.core.state, pf.FOLLOWING)
+        self.assertEqual(sim2.core.locked_id, 88)
+        self.assertEqual(sim2.core.corner_recapture_cross_id_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1398,5 +1398,83 @@ class FollowHotUpdateTests(unittest.TestCase):
         self.assertEqual(ups[0].target_x, 2.2)
 
 
+class CornerCoastingBridgeTests(unittest.TestCase):
+    """TASK-032 Stage C: bridge COASTING_CORNER gate & independent 2.6 s watchdog."""
+
+    def _make_coast_owned(self, *, enabled=True, hot_enabled=True):
+        mono = [500.0]
+        cfg = pf.Stage2BridgeConfig(
+            follow_hot_update_enabled=hot_enabled,
+            corner_coasting_enabled=enabled,
+            corner_coast_watchdog_s=2.6,
+        )
+        cfg.validate()
+        core = pf.Stage2BridgeCore(cfg, speed_params=SPEED_PARAMS,
+                                   monotonic_fn=lambda: mono[0])
+        core.set_transport_ready(True, True, hot_enabled)
+        core.on_person_status(T0, json.dumps(pstatus(1)))
+        core.on_controller_status(T0, json.dumps(ctrl_status()))
+        core.on_execution_status(T0, json.dumps(exec_status()))
+        ok, g = issue_goal(core, T0, x=1.5, y=0.0)
+        self.assertTrue(ok)
+        core.on_goal_context(T0 + 10_000_000, json.dumps({
+            "goal_source_stamp_ns": str(g.issue_stamp_ns),
+            "goal_key": "k-coast",
+            "goal_source_seq": 1,
+        }))
+        core.on_execution_status(T0 + 15_000_000, json.dumps(exec_status(
+            source=str(g.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-coast", seq=1)))
+        return core, g, mono
+
+    def test_default_disabled_stops_immediately_on_coasting_corner(self):
+        core, _g, _mono = self._make_coast_owned(enabled=False)
+        core.on_person_status(T0 + 50_000_000, json.dumps(pstatus(
+            2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        self.assertEqual(core.state, pf.BRIDGE_STOPPING)
+        self.assertTrue(core.pop_outbound_stops())
+
+    def test_enabled_allows_hot_update_during_coast_and_independent_watchdog_stops_at_2_6s(self):
+        core, g, mono = self._make_coast_owned(enabled=True, hot_enabled=True)
+        t1 = T0 + 100_000_000
+        mono[0] = 501.0
+        core.on_person_status(t1, json.dumps(pstatus(
+            2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+        self.assertEqual(core.pop_outbound_stops(), [])
+        # Coast hot update accepted while within 2.6 s budget.
+        core.on_execution_status(t1 + 50_000_000, json.dumps(exec_status(
+            source=str(g.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-coast", seq=1)))
+        ok = core.on_goal_shadow(t1 + 50_000_000, shadow(
+            t1 + 50_000_000, x=2.0, y=0.5, yaw=0.4, stamp_ns=t1 + 40_000_000))
+        self.assertTrue(ok, core.last_reject_reason)
+        self.assertEqual(len(core.pop_outbound_hot_updates()), 1)
+
+        # Even if Stage 1 keeps sending fresh COASTING_CORNER statuses past 2.6 s,
+        # bridge's independent monotonic watchdog MUST trigger /task/stop!
+        mono[0] = 503.65  # 2.65 s > 2.6 s
+        t2 = t1 + 150_000_000
+        core.on_person_status(t2, json.dumps(pstatus(
+            3, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        self.assertEqual(core.state, pf.BRIDGE_STOPPING)
+        self.assertEqual(core.state_reason, "CORNER_COAST_WATCHDOG_TIMEOUT")
+        self.assertTrue(core.pop_outbound_stops())
+
+    def test_idle_bridge_never_starts_new_goal_from_coasting_corner(self):
+        cfg = pf.Stage2BridgeConfig(corner_coasting_enabled=True)
+        core = make_core(T0, cfg=cfg)
+        core.on_person_status(T0 + 20_000_000, json.dumps(pstatus(
+            2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        ok, g = issue_goal(core, T0 + 30_000_000, x=1.5, y=0.0)
+        self.assertFalse(ok)
+        self.assertIsNone(g)
+        self.assertEqual(core.issued_goal_count, 0)
+        self.assertEqual(core.pending_shadow_reason, "PERSON_STATUS_NOT_FOLLOWING")
+        core.tick(T0 + 300_000_000)
+        self.assertEqual(core.last_reject_reason, "PERSON_STATUS_NOT_FOLLOWING")
+        self.assertEqual(core.issued_goal_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
