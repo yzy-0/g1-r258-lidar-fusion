@@ -1652,6 +1652,113 @@ class CornerCoastingBridgeTests(unittest.TestCase):
         self.assertEqual(core_lost.pop_outbound_hot_updates(), [])
         self.assertEqual(len(core_lost.pop_outbound_stops()), 1)
 
+    def _start_coast_pullback(self):
+        core, goal, mono = self._make_coast_owned()
+        t = T0 + 50_000_000
+        initial = dict(pstatus(2, "COASTING_CORNER", "CORNER_TRAIL_COASTING"),
+                       last_goal_source_stamp_s=t / NS,
+                       trail_to_target_xy=[[0.0, 0.0], [1.9, 0.35], [1.9, 0.7]])
+        core.on_person_status(t, initial)
+        self.assertTrue(core.on_goal_shadow(t, shadow(t, x=1.9, y=0.7, stamp_ns=t)))
+        self.assertEqual(len(core.pop_outbound_hot_updates()), 1)
+        n = t + 50_000_000
+        pullback = dict(initial, last_goal_source_stamp_s=n / NS,
+                        trail_to_target_xy=[[0.0, 0.0], [1.9, 0.35]])
+        return core, goal, mono, n, initial, pullback, shadow(n, x=1.9, y=0.35, stamp_ns=n)
+
+    def test_coast_pullback_order_and_fast_recapture(self):
+        for order in ("statusFirst", "shadowFirst", "noReturn", "delayedStatus"):
+            with self.subTest(order=order):
+                core, goal, mono, n, initial, update, msg = self._start_coast_pullback()
+                if order == "statusFirst":
+                    core.on_person_status(n, update)
+                core.on_goal_shadow(n, msg)
+                if order != "statusFirst":
+                    # Neither an old status nor a fresh pose can promote an unpaired goal.
+                    core.on_person_status(n, initial)
+                    core.on_execution_status(n, exec_status(
+                        source=goal.issue_stamp_ns, active=True, have_target=True,
+                        fsm="EXEC_TRAJ", key="k-coast", seq=1))
+                    self.assertEqual(core.pop_outbound_hot_updates(), [])
+                    if order != "delayedStatus":
+                        core.on_person_status(n, update)
+                if order != "noReturn":
+                    core.on_person_status(n + 50_000_000, dict(update, **pstatus(3)))
+                self.assertFalse(core.on_goal_shadow(n + 60_000_000, msg))
+                mono[0] += 0.35
+                core.tick(n + 70_000_000)
+                hot = core.pop_outbound_hot_updates()
+                self.assertEqual(len(hot), 1)
+                self.assertEqual(hot[0].poses, ((0.0, 0.0), (1.9, 0.35)))
+                self.assertEqual(hot[0].goal_key, "k-coast")
+                self.assertEqual(core.pop_outbound_stops(), [])
+
+    def test_lost_pullback_survives_recapture_or_hold_until_tick(self):
+        for state, reason in (("FOLLOWING", "FOLLOWING"), ("HOLD", "LOST_PENDING")):
+            for skipped_status in (False, True):
+                with self.subTest(state=state, skipped_status=skipped_status):
+                    core, _, mono, n, _, update, msg = self._start_coast_pullback()
+                    if not skipped_status:
+                        core.on_person_status(n, update)
+                    resumed = dict(update, **pstatus(3, state, reason))
+                    core.on_person_status(n + 50_000_000, resumed)
+                    mono[0] += 0.20
+                    core.on_person_status(n + 180_000_000, resumed)
+                    mono[0] += 0.11
+                    core.tick(n + 200_000_000)
+                    self.assertEqual(core.state_reason, "COAST_GOAL_SYNC_LOST")
+                    self.assertEqual(len(core.pop_outbound_stops()), 1)
+                    self.assertFalse(core.on_goal_shadow(n + 210_000_000, msg))
+                    self.assertEqual(core.pop_outbound_hot_updates(), [])
+
+    def test_recapture_cannot_promote_wrong_or_expired_pullback(self):
+        for mode in ("endpoint", "expired", "old_stamp"):
+            with self.subTest(mode=mode):
+                core, _, mono, n, initial, update, msg = self._start_coast_pullback()
+                core.on_person_status(n, update)
+                resumed = dict(update, **pstatus(3))
+                if mode == "endpoint":
+                    resumed["trail_to_target_xy"] = initial["trail_to_target_xy"]
+                if mode == "old_stamp":
+                    resumed["last_goal_source_stamp_s"] = initial["last_goal_source_stamp_s"]
+                core.on_person_status(n + 50_000_000, resumed)
+                if mode == "expired":
+                    mono[0] += 0.31
+                self.assertFalse(core.on_goal_shadow(n + 60_000_000, msg))
+                mono[0] += 0.31
+                core.tick(n + 100_000_000)
+                self.assertEqual(core.pop_outbound_hot_updates(), [])
+                self.assertEqual(core.state_reason, "COAST_GOAL_SYNC_LOST")
+
+    def test_new_paired_target_can_supersede_lost_pullback(self):
+        core, _, mono, n, _, update, _ = self._start_coast_pullback()
+        core.on_person_status(n, update)
+        mono[0] += 0.10
+        next_stamp = n + 100_000_000
+        resumed = dict(pstatus(3), last_goal_source_stamp_s=next_stamp / NS,
+                       trail_to_target_xy=[[0.0, 0.0], [1.6, 0.2]])
+        core.on_person_status(next_stamp, resumed)
+        self.assertTrue(core.on_goal_shadow(next_stamp, shadow(
+            next_stamp, x=1.6, y=0.2, stamp_ns=next_stamp)))
+        mono[0] += 0.31
+        core.tick(next_stamp + 50_000_000)
+        self.assertEqual([u.poses[-1] for u in core.pop_outbound_hot_updates()], [(1.6, 0.2)])
+        self.assertEqual(core.pop_outbound_stops(), [])
+
+    def test_completed_claim_drops_unpaired_coast_pullback(self):
+        core, goal, mono, n, _, update, msg = self._start_coast_pullback()
+        self.assertFalse(core.on_goal_shadow(n, msg))
+        self.assertIsNotNone(core.pending_shadow)
+        core.on_execution_status(n + 10_000_000, exec_status(
+            source=goal.issue_stamp_ns, term="COMPLETED", key="k-coast", seq=1))
+        self.assertEqual(core.state, pf.BRIDGE_IDLE)
+        self.assertIsNone(core.pending_shadow)
+        mono[0] += 0.31
+        core.on_person_status(n + 50_000_000, dict(update, **pstatus(3)))
+        self.assertEqual(core.pop_outbound_goals(), [])
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+        self.assertEqual(core.pop_outbound_stops(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
