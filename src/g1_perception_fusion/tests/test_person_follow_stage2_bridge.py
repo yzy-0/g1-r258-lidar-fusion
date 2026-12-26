@@ -1257,6 +1257,8 @@ class FollowHotUpdateTests(unittest.TestCase):
         payload = json.loads(u1.to_json())
         self.assertEqual(payload["update_seq"], 1)
         self.assertEqual(payload["goal_source_seq"], 12)
+        self.assertEqual(payload["goal_source_stamp_ns"], str(g1.issue_stamp_ns))
+        self.assertIsInstance(payload["goal_source_stamp_ns"], str)
 
         # Second hot update increments update_seq and caps oversized trail <= 200.
         t3 = t2 + 100_000_000
@@ -1346,6 +1348,54 @@ class FollowHotUpdateTests(unittest.TestCase):
         self.assertEqual(core3.state, pf.BRIDGE_IDLE)
         self.assertEqual(core3.follow_update_seq, 0)
         self.assertIsNone(core3.active_goal_source_seq)
+
+    def test_hot_update_rejected_when_not_exec_or_obstacle_wait_without_poisoning_target(self):
+        core, _ = self._make_hot_core(T0, enabled=True, connected=True)
+        ok1, g1 = issue_goal(core, T0, x=1.5, y=0.0)
+        self.assertTrue(ok1)
+        self._ack_with_seq(core, T0 + 10_000_000, g1.issue_stamp_ns, key="k-blk", seq=6,
+                           pose=(0.0, 0.0, 0.0))
+        prev_target = core.last_issued_target
+        t = T0 + 80_000_000
+        for idx, (fsm, obs_wait) in enumerate((
+            ("GEN_NEW_TRAJ", False),
+            ("WAIT_BLOCKED", False),
+            ("EXEC_TRAJ", True),
+        ), start=2):
+            t_i = t + idx * 50_000_000
+            core.on_person_status(t_i, json.dumps(pstatus(idx)))
+            es = exec_status(
+                source=str(g1.issue_stamp_ns), active=True, have_target=True,
+                fsm=fsm, key="k-blk", seq=6, pose=(0.0, 0.0, 0.0))
+            if obs_wait:
+                es["obstacle_wait"] = True
+            core.on_execution_status(t_i, json.dumps(es))
+            ok = core.on_goal_shadow(t_i, shadow(t_i, x=2.2, y=0.3, yaw=0.1,
+                                                 stamp_ns=t_i - 10_000_000))
+            self.assertFalse(ok)
+            self.assertEqual(core.last_reject_reason, "HOT_UPDATE_NAV_NOT_EXEC")
+            self.assertEqual(core.pop_outbound_goals(), [])
+            self.assertEqual(core.pop_outbound_hot_updates(), [])
+            self.assertEqual(core.follow_update_seq, 0)
+            self.assertEqual(core.last_issued_target, prev_target)
+
+        # Once planner returns to EXEC_TRAJ with obstacle_wait=False, the exact
+        # same target succeeds via hot-update (not dropped as idempotent dup).
+        t_ok = t + 300_000_000
+        core.on_person_status(t_ok, json.dumps(pstatus(10)))
+        es_ok = exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-blk", seq=6, pose=(0.0, 0.0, 0.0))
+        es_ok["obstacle_wait"] = False
+        core.on_execution_status(t_ok, json.dumps(es_ok))
+        ok_final = core.on_goal_shadow(t_ok, shadow(t_ok, x=2.2, y=0.3, yaw=0.1,
+                                                    stamp_ns=t_ok - 10_000_000))
+        self.assertTrue(ok_final, core.last_reject_reason)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        ups = core.pop_outbound_hot_updates()
+        self.assertEqual(len(ups), 1)
+        self.assertEqual(ups[0].update_seq, 1)
+        self.assertEqual(ups[0].target_x, 2.2)
 
 
 if __name__ == "__main__":

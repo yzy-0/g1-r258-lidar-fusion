@@ -945,10 +945,11 @@ class PersonFollowCore:
                             "lateral_deg": 0.0,
                             "guard_kind": GUARD_KIND,
                         }
-            elif obs_rejected:
-                # P1-2 (TASK-030.1): when the trail is still short and the
-                # current frame was rejected as a depth spike or wall-pulled
-                # point, never fall through to line mode with the raw spike.
+            if obs_rejected and tx is None:
+                # P1-2 / TASK-030.1 P2: when the current frame was rejected as
+                # a depth spike or wall-pulled point and no valid trail target
+                # was selected (short trail OR trail blocked simultaneously),
+                # never fall through to line mode with the raw spike.
                 self._record_outcome("HOLD_TRAIL_POINT_REJECTED")
                 self._set_state(HOLD, "TARGET_BLOCKED", now_s)
                 return

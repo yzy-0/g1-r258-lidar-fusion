@@ -455,7 +455,7 @@ class OutboundHotUpdate:
         return json.dumps({
             "schema_version": 1,
             "goal_key": str(self.goal_key),
-            "goal_source_stamp_ns": int(self.goal_source_stamp_ns),
+            "goal_source_stamp_ns": str(int(self.goal_source_stamp_ns)),
             "goal_source_seq": int(self.goal_source_seq),
             "update_seq": int(self.update_seq),
             "source_monotonic_s": float(self.source_monotonic_s),
@@ -774,6 +774,10 @@ class Stage2BridgeCore:
                     reasons.append("NAV_TARGET_NOT_OWNED")
                 if not (nav_active or have_target or fsm_active):
                     reasons.append("NAV_NOT_ACTIVE")
+                if self._can_send_hot_update():
+                    if (fsm not in ("EXEC_TRAJ", "REPLAN_TRAJ")
+                            or e.get("obstacle_wait") is True):
+                        reasons.append("HOT_UPDATE_NAV_NOT_EXEC")
         return reasons
 
     def _issue_precondition_reason(self, now_ns: int) -> Optional[str]:

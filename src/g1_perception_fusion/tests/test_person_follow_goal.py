@@ -1146,6 +1146,29 @@ class HardeningTests(unittest.TestCase):
         self.assertAlmostEqual(poly[0][0], 0.0, delta=0.05)
         self.assertAlmostEqual(poly[-1][0], 2.0, delta=0.05)
 
+    def test_task030_1_p2_blocked_trail_plus_spike_never_leaks_to_line_mode(self):
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.3, goal_min_interval_s=0.1,
+            trail_following_enabled=True,
+        )
+        enroll(sim, x=1.6)
+        t = 101.2
+        for x in (1.8, 2.0, 2.2, 2.4, 2.6, 2.8, 3.0):
+            sim.feed(t, [obs(1, x, 0.0)])
+            t += 0.25
+        sim.core.pop_shadow_goals()
+        # Saturate the trail corridor (0.8..2.6, y=0) with obstacles while
+        # simultaneously feeding a depth spike to (2.8, 1.2) (d=3.05 m <= 3.5 m,
+        # jump 1.22 m > 0.60 m) whose line-mode target (1.88, 0.81) would be in
+        # open space. Must HOLD(TARGET_BLOCKED), never leak to line mode!
+        trail_wall = [(x * 0.1, 0.0) for x in range(8, 28, 2)]
+        sim.feed(t - 0.20, [obs(1, 2.8, 1.2)], map_points=trail_wall)
+        self.assertGreaterEqual(sim.core.trail_flyer_reject_count, 1)
+        self.assertEqual(sim.core.state, pf.HOLD)
+        self.assertEqual(sim.core.state_reason, "TARGET_BLOCKED")
+        self.assertEqual(sim.core.pop_shadow_goals(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
