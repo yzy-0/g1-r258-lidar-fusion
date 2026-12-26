@@ -1635,5 +1635,139 @@ class TrailContinuityTests(unittest.TestCase):
         self.assertEqual(sim.core.state, pf.CANCEL_TOO_CLOSE)
 
 
+class CornerAnchorTests(unittest.TestCase):
+    def sim(self, enabled=True, budget=1.4):
+        sim = Sim(too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+                  fallback_min_person_distance_m=0.9, min_goal_from_robot_m=0.65,
+                  goal_min_displacement_m=0.60, goal_min_interval_s=1.0,
+                  lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+                  trail_following_enabled=True, corner_coasting_enabled=enabled,
+                  corner_coast_max_dist_m=budget)
+        enroll(sim)
+        sim.core.pop_shadow_goals()
+        return sim
+
+    def coast(self, points, budget=1.4):
+        sim = self.sim(budget=budget)
+        sim.core._trail = [pf.TrailPoint(100 + i * .1, *pt) for i, pt in enumerate(points)]
+        sim.core._last_target_body_xy = points[-1]
+        sim.feed(101.1, [])
+        sim.feed(101.36, [])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        return sim
+
+    def test_anchor_by_arc_not_chord_and_no_reselection_on_odom_noise(self):
+        sim = self.coast([(.5, 0), (.9, 0), (1.1, 0), (1.1, .28), (1.1, .60)])
+        c = sim.core
+        anchor, = c.pop_shadow_goals()
+        self.assertAlmostEqual(anchor.y_m, .28)
+        for i in range(1, 12):
+            t = 101.36 + i * .09
+            sim.add_odom_to(t, x=.065 * i, y=.04 * (-1)**i)
+            sim.feed(t, [])
+            self.assertEqual(c.state, pf.COASTING_CORNER)
+            self.assertEqual(c.last_goal, anchor)
+        self.assertGreater(c._coast_last_dist_m, .75)
+        self.assertEqual(c.pop_shadow_goals(), [])
+
+    def test_anchor_no_coast_when_folded_tail_already_reached(self):
+        sim = self.sim()
+        c = sim.core
+        c._trail = [pf.TrailPoint(i, *xy) for i, xy in enumerate(
+            [(.1, 0.), (.55, 0.), (.55, .18), (.2, .18)])]
+        c._last_target_body_xy = (.2, .18)
+        sim.feed(101.1, [])
+        sim.feed(101.36, [])
+        self.assertNotEqual(c.state, pf.COASTING_CORNER)
+        self.assertEqual(c.pop_shadow_goals(), [])
+
+    def test_anchor_short_hot_only_and_arrival(self):
+        sim = self.coast([(.48, 0), (.8, .35), (1.2, .85)], budget=.7)
+        c = sim.core
+        anchor, = c.pop_shadow_goals()
+        self.assertAlmostEqual(anchor.x_m, .48)
+        self.assertFalse(c._maybe_emit_goal(.48, 0, 0, 101.38, 0, 0, force=True))
+        sim.add_odom_to(101.5, x=.14)
+        sim.feed(101.5, [])
+        self.assertEqual(c.state, pf.CANCEL_LOST)
+        self.assertEqual(c.state_reason, "CORNER_COAST_ANCHOR_REACHED")
+        self.assertEqual(c.pop_shadow_goals(), [])
+
+    def test_anchor_obstacle_pullback_never_rebounds(self):
+        sim = self.coast([(.5, 0), (.82, 0), (1.13, 0), (1.43, .65)])
+        c = sim.core
+        entry, = c.pop_shadow_goals()
+        sim.feed(101.45, [], map_points=[(entry.x_m, entry.y_m)])
+        shorter, = c.pop_shadow_goals()
+        self.assertAlmostEqual(shorter.x_m, .82)
+        sim.feed(101.55, [])
+        self.assertEqual(c.last_goal, shorter)
+        self.assertEqual(c.pop_shadow_goals(), [])
+        sim.feed(101.65, [], map_points=[(.3, 0)])
+        self.assertEqual(c.state, pf.CANCEL_LOST)
+
+    def test_anchor_no_preview_on_straight_inward_or_blocked_turn(self):
+        c = self.sim().core
+        c.last_goal = pf.GoalShadow(101., 1.8, 0, 0., 1, 1)
+        for sign in (1, -1):
+            pts = [(1.8, sign * .3 * i) for i in range(5)]
+            c._trail = [pf.TrailPoint(i, *xy) for i, xy in enumerate(pts)]
+            c.on_map_cloud(101.4, "map", [(1.0, 0.)])
+            self.assertIsNone(c._turn_preview(0., 0., 0., *pts[-1], 101.4))
+            c.on_map_cloud(101.4, "map", FAR_MAP)
+            self.assertIsNotNone(c._turn_preview(0., 0., 0., *pts[-1], 101.4))
+            c._trail = [pf.TrailPoint(i, 1.8, sign * (2.4 - .3 * i)) for i in range(5)]
+            self.assertIsNone(c._turn_preview(0., 0., 0., *pts[-1], 101.4))
+        c._trail = [pf.TrailPoint(i, 1.0 + .3 * i, .1) for i in range(5)]
+        self.assertIsNone(c._turn_preview(0., 0., 0., 2.2, .1, 101.4))
+
+    def test_anchor_lost_entry_travel_counts_and_held_target_does_not_extend_budget(self):
+        sim = self.sim()
+        c = sim.core
+        c._last_target_body_xy = (1.4, 1.)
+        c._trail = [pf.TrailPoint(i, x, y) for i, (x, y) in enumerate(
+            [(.52, 0.), (.94, 0.), (1.22, .28), (1.22, .48), (1.22, .85)])]
+        sim.feed(101.1, [])
+        sim.add_odom_to(101.36, x=.2)
+        sim.feed(101.36, [])
+        goal, = c.pop_shadow_goals()
+        self.assertAlmostEqual(goal.x_m, 1.22)
+        self.assertAlmostEqual(goal.y_m, .28)
+        # Accumulate real travel without ever reaching the anchor.
+        for i in range(1, 17):
+            t = 101.36 + i * .09
+            sim.add_odom_to(t, x=.2 + .08 * (i % 2))
+            sim.feed(t, [])
+            if c.state == pf.CANCEL_LOST:
+                break
+        self.assertEqual(c.state_reason, "CORNER_COAST_MAX_DIST")
+        self.assertEqual(c.pop_shadow_goals(), [])
+
+    def test_anchor_visible_turn_updates_xy_before_throttle_both_sides(self):
+        for side in (-1, 1):
+            for enabled in (True, False):
+                with self.subTest(side=side, enabled=enabled):
+                    sim = self.sim(enabled)
+                    c = sim.core
+                    pts = [(1.3, 0), (1.6, 0), (1.8, 0), (1.8, .3 * side),
+                           (1.8, .6 * side), (1.8, .9 * side), (1.8, 1.2 * side)]
+                    c._trail = [pf.TrailPoint(100 + i * .1, *pt) for i, pt in enumerate(pts)]
+                    c._last_obs_map = (101., *pts[-1])
+                    c.last_goal = pf.GoalShadow(101., 1.8, 0, 0., 1, 1)
+                    c.last_goal_stamp_s = 101.
+                    sim.feed(101.40, [obs(1, *pts[-1])])
+                    goals = c.pop_shadow_goals()
+                    if not enabled:
+                        self.assertEqual(goals, [])
+                        continue
+                    self.assertEqual(c.goal_selection_mode, "turn_preview")
+                    goal, = goals
+                    self.assertGreater(goal.y_m * side, .20)
+                    self.assertLessEqual(goal.y_m * side, .30 + 1e-6)
+                    self.assertEqual(c._trail_to_target_xy[-1], [1.8, round(goal.y_m, 3)])
+                    sim.feed(101.46, [obs(1, *pts[-1])])
+                    self.assertEqual(c.pop_shadow_goals(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

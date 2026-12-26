@@ -1604,6 +1604,49 @@ class CornerCoastingBridgeTests(unittest.TestCase):
         self.assertEqual(core_wd.pop_outbound_goals(), [])
         self.assertEqual(len(core_wd.pop_outbound_stops()), 1)
 
+    def test_anchor_same_xy_entry_refreshes_once_without_reissuing_manual_goal(self):
+        core, _, mono = self._make_coast_owned()
+        t = T0 + 50_000_000
+        status = dict(pstatus(2, "COASTING_CORNER", "CORNER_TRAIL_COASTING"),
+                      last_goal_source_stamp_s=t / NS, trail_to_target_xy=[[0, 0], [1.5, 0]])
+        core.on_person_status(t, status)
+        msg = shadow(t, x=1.5, y=0., stamp_ns=t)
+        self.assertTrue(core.on_goal_shadow(t, msg), core.last_reject_reason)
+        self.assertFalse(core.on_goal_shadow(t, msg))
+        mono[0] += .35
+        core.on_person_status(t + 100_000_000, status)
+        self.assertEqual(len(core.pop_outbound_hot_updates()), 1)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        self.assertEqual(core.pop_outbound_stops(), [])
+
+    def test_anchor_same_xy_shadow_first_waits_for_matching_entry(self):
+        core, _, _ = self._make_coast_owned()
+        t = T0 + 50_000_000
+        core.on_person_status(t, pstatus(2, "HOLD", "LOST_PENDING"))
+        msg = shadow(t, x=1.5, y=0., stamp_ns=t)
+        self.assertFalse(core.on_goal_shadow(t, msg))
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+        core.on_person_status(t + 10_000_000, dict(
+            pstatus(3, "COASTING_CORNER", "CORNER_TRAIL_COASTING"),
+            last_goal_source_stamp_s=t / NS, trail_to_target_xy=[[0, 0], [1.5, 0]]))
+        self.assertEqual(len(core.pop_outbound_hot_updates()), 1)
+        self.assertEqual(core.pop_outbound_goals(), [])
+
+    def test_anchor_short_hot_update_still_checks_pose_age(self):
+        for distance, accepted in ((.48, True), (.29, False)):
+            with self.subTest(distance=distance):
+                core, _, _ = self._make_coast_owned()
+                t = T0 + 200_000_000
+                core.on_person_status(t, dict(
+                    pstatus(2, "COASTING_CORNER", "CORNER_TRAIL_COASTING"),
+                    last_goal_source_stamp_s=t / NS, trail_to_target_xy=[[0, 0], [distance, 0]]))
+                ok = core.on_goal_shadow(t, shadow(t, x=distance, y=0., stamp_ns=t))
+                self.assertEqual(ok, accepted)
+                self.assertEqual(len(core.pop_outbound_hot_updates()), int(accepted))
+                self.assertEqual(core.pop_outbound_goals(), [])
+                if not accepted:
+                    self.assertEqual(core.last_reject_reason, "SHORT_PATH_TOO_CLOSE")
+
     def test_task032_3_bidirectional_coast_pairing_and_lost_shadow_sync_stop(self):
         # 1) statusFirst with mismatched stamp or endpoint MUST reject (0 hot_update).
         core, g, mono = self._make_coast_owned(enabled=True, hot_enabled=True)

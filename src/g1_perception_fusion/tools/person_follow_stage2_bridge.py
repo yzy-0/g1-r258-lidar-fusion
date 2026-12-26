@@ -897,7 +897,15 @@ class Stage2BridgeCore:
                         reasons.append("SHORT_PATH_TOO_CLOSE")
                     elif distance > self.cfg.max_goal_distance_m:
                         reasons.append("GOAL_TOO_FAR")
-        if self.last_issued_target is not None:
+        # Entry may reuse the final visible XY with a new frozen route. A
+        # matched, owned refresh must reach the hot channel to arm sync. For
+        # shadow-first delivery defer duplicate detection until status arrives.
+        entry_refresh = (self.cfg.corner_coasting_enabled and self._can_send_hot_update()
+                         and self._last_coast_issued_stamp_ns is None
+                         and (p_cur.get("state") == "COASTING_CORNER"
+                              or (p_cur.get("state") == "HOLD"
+                                  and p_cur.get("state_reason") == "LOST_PENDING")))
+        if self.last_issued_target is not None and not entry_refresh:
             lx, ly, lyaw = self.last_issued_target
             yaw = _quat_yaw(shadow.qx / norm, shadow.qy / norm,
                             shadow.qz / norm, shadow.qw / norm)

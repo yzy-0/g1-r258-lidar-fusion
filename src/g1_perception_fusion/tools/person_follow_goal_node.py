@@ -495,6 +495,8 @@ class PersonFollowCore:
         self._coast_start_s: Optional[float] = None
         self._coast_start_odom: Optional[Tuple[float, float]] = None
         self._coast_trail: List[TrailPoint] = []
+        self._coast_anchor_idx: Optional[int] = None
+        self._coast_cursor = 0
         self._coast_tail_dir: Optional[Tuple[float, float]] = None
         self._coast_reacquire_id: Optional[int] = None
         self._coast_reacquire_hist: List[Tuple[float, float, float]] = []
@@ -547,6 +549,8 @@ class PersonFollowCore:
         self._coast_start_s = None
         self._coast_start_odom = None
         self._coast_trail.clear()
+        self._coast_anchor_idx = None
+        self._coast_cursor = 0
         self._coast_tail_dir = None
         self._coast_reacquire_id = None
         self._coast_reacquire_hist.clear()
@@ -964,63 +968,63 @@ class PersonFollowCore:
         return True
 
     def _select_coast_target(self, rx: float, ry: float) -> Optional[Tuple[float, float, float, List[List[float]]]]:
-        """Pick a collision-free target strictly on the frozen breadcrumb trail (zero extrapolation, forward-only)."""
-        if len(self._coast_trail) < 2 or self._coast_start_odom is None:
+        """Lock a real footprint on entry. Only an obstruction can shorten it."""
+        trail = self._coast_trail
+        if len(trail) < 2 or self._coast_start_odom is None:
             return None
-        tail = self._coast_trail[-1]
-        if math.hypot(tail.x_m - rx, tail.y_m - ry) <= self.cfg.corner_coast_end_tol_m:
+        # A folded trail can end at the robot before the selected anchor.
+        if math.hypot(trail[-1].x_m - rx, trail[-1].y_m - ry) <= self.cfg.corner_coast_end_tol_m:
             return None
-        # Find nearest point on frozen trail so we only move forward along unconsumed points.
-        nearest_idx = min(
-            range(len(self._coast_trail)),
-            key=lambda i: math.hypot(self._coast_trail[i].x_m - rx, self._coast_trail[i].y_m - ry),
-        )
-        remaining_budget = max(0.0, self.cfg.corner_coast_max_dist_m - self._coast_last_dist_m)
-        min_step = max(0.25, self.cfg.min_goal_from_robot_m)
-        if remaining_budget < min_step:
+        anchor = self._coast_anchor_idx
+        limit = len(trail) - 1 if anchor is None else anchor
+        # Never reintroduce an already consumed section of the frozen path.
+        start = min(range(self._coast_cursor, limit + 1),
+                    key=lambda i: math.hypot(trail[i].x_m - rx, trail[i].y_m - ry))
+        self._coast_cursor = start
+        arc = self._coast_last_dist_m
+        poly = [(rx, ry)]
+        best = None
+        prev_xy = (rx, ry)
+        for idx in range(start, limit + 1):
+            pt = trail[idx]
+            xy = (pt.x_m, pt.y_m)
+            arc += math.hypot(pt.x_m - prev_xy[0], pt.y_m - prev_xy[1])
+            prev_xy = xy
+            # Apply remaining arc to new issues only. Actual travel is always
+            # limited independently by _advance_coast_odom, even without frames.
+            if anchor is None and arc > self.cfg.corner_coast_max_dist_m + 1e-9:
+                break
+            if not self._segment_clear(*poly[-1], *xy):
+                break
+            distance = math.hypot(pt.x_m - rx, pt.y_m - ry)
+            if math.hypot(pt.x_m - poly[-1][0], pt.y_m - poly[-1][1]) >= 0.05:
+                poly.append(xy)
+            if (distance <= self.cfg.corner_coast_end_tol_m or distance < 0.25
+                    or (idx != anchor and arc > self.cfg.corner_coast_max_dist_m + 1e-9)):
+                continue
+            if not self._segment_clear(rx, ry, *xy):
+                continue
+            best = (idx, len(poly))
+        if best is None:
             return None
-        # Walk backwards from frozen trail tail down to nearest_idx to find the
-        # farthest REAL frozen trail point within remaining_budget whose entire
-        # connecting polyline from (rx, ry) clears min_clearance_m.
-        for idx in range(len(self._coast_trail) - 1, nearest_idx - 1, -1):
-            pt = self._coast_trail[idx]
-            d_rob = math.hypot(pt.x_m - rx, pt.y_m - ry)
-            if d_rob > remaining_budget or d_rob < min_step:
-                continue
-            clr = self._clearance(pt.x_m, pt.y_m)
-            if clr is None or clr < self.cfg.min_clearance_m:
-                continue
-            # Build forward-only polyline from robot through unconsumed frozen points to pt.
-            poly_pts: List[Tuple[float, float]] = [(rx, ry)]
-            for k in range(nearest_idx, idx + 1):
-                p = self._coast_trail[k]
-                if math.hypot(p.x_m - poly_pts[-1][0], p.y_m - poly_pts[-1][1]) >= 0.05:
-                    poly_pts.append((p.x_m, p.y_m))
-            if math.hypot(pt.x_m - poly_pts[-1][0], pt.y_m - poly_pts[-1][1]) >= 0.02:
-                poly_pts.append((pt.x_m, pt.y_m))
-            # Verify every connecting segment clears obstacles (P0-2).
-            ok_seg = True
-            for k in range(len(poly_pts) - 1):
-                if not self._segment_clear(poly_pts[k][0], poly_pts[k][1],
-                                           poly_pts[k + 1][0], poly_pts[k + 1][1]):
-                    ok_seg = False
-                    break
-            if not ok_seg:
-                continue
-            self.map_clearance_m = clr
-            yaw = math.atan2(pt.y_m - ry, pt.x_m - rx)
-            if idx > nearest_idx:
-                prev = self._coast_trail[max(nearest_idx, idx - 2)]
-                if math.hypot(pt.x_m - prev.x_m, pt.y_m - prev.y_m) > 1e-3:
-                    yaw = math.atan2(pt.y_m - prev.y_m, pt.x_m - prev.x_m)
-            poly_out = [[round(a, 3), round(b, 3)] for a, b in poly_pts]
-            return (pt.x_m, pt.y_m, yaw, poly_out)
-        return None
+        idx, count = best
+        self._coast_anchor_idx = idx
+        pt = trail[idx]
+        poly = poly[:count]
+        if poly[-1] != (pt.x_m, pt.y_m):
+            poly.append((pt.x_m, pt.y_m))
+        self.map_clearance_m = self._clearance(pt.x_m, pt.y_m)
+        prev = trail[max(start, idx - 2)]
+        dx, dy = (pt.x_m - prev.x_m, pt.y_m - prev.y_m) if idx > start else (pt.x_m - rx, pt.y_m - ry)
+        return pt.x_m, pt.y_m, math.atan2(dy, dx), [[round(x, 3), round(y, 3)] for x, y in poly]
 
     def _maybe_emit_goal(self, tx: float, ty: float, yaw: float,
                          msg_stamp_s: float, rx: float, ry: float,
-                         force: bool = False) -> bool:
-        if math.hypot(tx - rx, ty - ry) < self.cfg.min_goal_from_robot_m:
+                         force: bool = False, *, coast_update: bool = False) -> bool:
+        # Coast only runs on an owned hot-update channel. The bridge adds
+        # pose-age compensation and rejects stale, short or unowned updates.
+        minimum = 0.25 if coast_update else self.cfg.min_goal_from_robot_m
+        if math.hypot(tx - rx, ty - ry) < minimum:
             return False
         last = self.last_goal
         if force or last is None:
@@ -1081,6 +1085,8 @@ class PersonFollowCore:
         self._coast_cum_dist_m = math.hypot(rx - self._coast_start_odom[0], ry - self._coast_start_odom[1])
         self._coast_last_dist_m = self._coast_cum_dist_m
         self._coast_trail = list(self._trail)
+        self._coast_anchor_idx = None
+        self._coast_cursor = nearest_idx
         self._coast_tail_dir = self._compute_trail_tail_dir(self._coast_trail)
         self._coast_reacquire_id = None
         self._coast_reacquire_hist.clear()
@@ -1092,7 +1098,7 @@ class PersonFollowCore:
         tx, ty, yaw, poly = pick
         # P0-1: MUST force-emit the bounded coast target on entry so downstream
         # never continues chasing an older unbounded pre-coast goal!
-        if not self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry, force=True):
+        if not self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry, force=True, coast_update=True):
             self._clear_coast()
             return False
         self.corner_coast_enter_count += 1
@@ -1213,25 +1219,24 @@ class PersonFollowCore:
                         self._coast_reacquire_id = None
                         self._coast_reacquire_hist.clear()
 
+        anchor = self._coast_anchor_idx
+        if anchor is None:
+            self._cancel(CANCEL_LOST, "CORNER_COAST_STATE_INVALID", now_s)
+            return
+        pt = self._coast_trail[anchor]
+        if math.hypot(pt.x_m - rx, pt.y_m - ry) <= self.cfg.corner_coast_end_tol_m:
+            self._record_outcome("CANCEL_LOST_CORNER_REACHED")
+            self._cancel(CANCEL_LOST, "CORNER_COAST_ANCHOR_REACHED", now_s)
+            return
         pick = self._select_coast_target(rx, ry)
         if pick is None:
             self._record_outcome("CANCEL_LOST_CORNER_EXHAUSTED")
             self._cancel(CANCEL_LOST, "CORNER_COAST_TRAIL_EXHAUSTED", now_s)
             return
         tx, ty, yaw, poly = pick
-        # TASK-032.3 (P0): If the safe coast target shifted/shortened (e.g. obstacle
-        # appeared on the old coast goal) or the old goal/segment is no longer clear,
-        # bypass normal displacement/interval throttle with force=True so the robot
-        # never keeps chasing an invalidated target; fail-closed if emission fails.
-        prev_goal = self.last_goal
-        need_force = (
-            prev_goal is None
-            or math.hypot(tx - prev_goal.x_m, ty - prev_goal.y_m) > 0.05
-            or (self._clearance(prev_goal.x_m, prev_goal.y_m) or 0.0) < self.cfg.min_clearance_m
-            or not self._segment_clear(rx, ry, prev_goal.x_m, prev_goal.y_m)
-        )
-        if need_force:
-            emitted = self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry, force=True)
+        if self._coast_anchor_idx != anchor:
+            emitted = self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry,
+                                            force=True, coast_update=True)
             if not emitted:
                 self._record_outcome("CANCEL_LOST_CORNER_EMIT_FAILED")
                 self._cancel(CANCEL_LOST, "CORNER_COAST_GOAL_EMIT_FAILED", now_s)
@@ -1538,6 +1543,16 @@ class PersonFollowCore:
                 _segment_point_distance(rx, ry, prev.x_m, prev.y_m, px, py) < self.cfg.too_close_m
                 or not self._segment_clear(rx, ry, prev.x_m, prev.y_m))
 
+        preview = None
+        if (self.cfg.corner_coasting_enabled and self.cfg.trail_following_enabled
+                and selected_mode == "trail" and not obs_rejected and not spacing_update
+                and self._distance_stop_s is None and len(valid_people) == 1):
+            preview = self._turn_preview(rx, ry, odom.yaw_rad, px, py, msg_stamp_s)
+            if preview is not None:
+                tx, ty, yaw, selected_trail_arc = preview
+                self.map_clearance_m = self._clearance(tx, ty)
+                self.goal_selection_mode = "turn_preview"
+
         # TASK-029.1: do not emit a shadow that the bridge's unchanged 0.60 m
         # short-path guard would certainly reject, and never advance last_goal
         # for such a non-issued target.  Once the person opens the gap this
@@ -1564,10 +1579,56 @@ class PersonFollowCore:
                 return
         self._set_state(FOLLOWING, "FOLLOWING", now_s)
         self._record_outcome("FOLLOWING")
-        if self._maybe_emit_goal(tx, ty, yaw, msg_stamp_s, rx, ry, force=resume or spacing_update):
+        if self._maybe_emit_goal(tx, ty, yaw, msg_stamp_s, rx, ry,
+                                 force=resume or spacing_update or preview is not None):
             self._distance_stop_s = None
             if spacing_update and not resume:
                 self._spacing_update_stamp_s = float(msg_stamp_s)
+
+    def _turn_preview(self, rx: float, ry: float, robot_yaw: float,
+                      px: float, py: float, stamp_s: float):
+        """Move the reference endpoint around a visible bend, not just its yaw."""
+        old = self.last_goal
+        if old is None or stamp_s - old.stamp_s < 0.35 or len(self._trail) < 3:
+            return None
+        bearing = _wrap_angle(math.atan2(py - ry, px - rx) - robot_yaw)
+        if not math.radians(15) <= abs(bearing) < math.pi / 2:
+            return None
+        # Use a chord across several accepted steps rather than a single
+        # lateral jump. A person already moving inward must not pull the turn.
+        behind = self._point_at_arc_from_tail(0.45)
+        if behind is None:
+            return None
+        tail = self._trail[-1]
+        dx, dy = tail.x_m - behind[0], tail.y_m - behind[1]
+        side = math.copysign(1.0, bearing)
+        lateral = side * (math.cos(robot_yaw) * dy - math.sin(robot_yaw) * dx)
+        if lateral < 0.15 or side * _wrap_angle(math.atan2(dy, dx) - robot_yaw - bearing) <= 0:
+            return None
+        old_error = abs(_wrap_angle(math.atan2(old.y_m - ry, old.x_m - rx)
+                                    - math.atan2(py - ry, px - rx)))
+        # Up to 10 cm of anticipation at the live 1 m offset. Check actual
+        # separation, not just arc length, on noisy or tightly curved trails.
+        margin = max(self.cfg.too_close_m, self.cfg.fallback_min_person_distance_m)
+        weight = min(1.0, (abs(bearing) - math.radians(15)) / math.radians(15))
+        offset = self.cfg.goal_offset_m
+        arc = min(offset, max(margin, offset * (1.0 - 0.1 * weight)))
+        while True:
+            sample = self._sample_trail_from_tail(arc)
+            if sample is None:
+                return None
+            x, y, yaw = sample
+            error = abs(_wrap_angle(math.atan2(y - ry, x - rx) - math.atan2(py - ry, px - rx)))
+            if (old_error - error >= math.radians(2)
+                    and math.hypot(x - old.x_m, y - old.y_m) >= 0.12
+                    and math.hypot(x - rx, y - ry) >= self.cfg.min_goal_from_robot_m
+                    and _segment_point_distance(rx, ry, x, y, px, py) >= margin):
+                if self._safe_follow_prefix(rx, ry, x, y, px, py, arc):
+                    return x, y, yaw, arc
+                return None
+            if arc >= offset:
+                return None
+            arc = min(offset, arc + self.cfg.fallback_step_m)
 
     def _safe_follow_prefix(self, rx: float, ry: float, tx: float, ty: float,
                             px: float, py: float, arc: Optional[float]) -> bool:
@@ -1946,6 +2007,7 @@ class PersonFollowCore:
                                    if (self.state == COASTING_CORNER and self._coast_start_s is not None and now_s is not None)
                                    else 0.0),
             "coasting_dist_m": round(self._coast_last_dist_m, 3),
+            "coast_anchor_index": self._coast_anchor_idx,
             "corner_coast_enter_count": int(self.corner_coast_enter_count),
             "corner_recapture_same_id_count": int(self.corner_recapture_same_id_count),
             "corner_recapture_cross_id_count": int(self.corner_recapture_cross_id_count),
