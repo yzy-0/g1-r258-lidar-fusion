@@ -1449,7 +1449,7 @@ def _load_node_config() -> Optional[PersonFollowConfig]:
         trail_max_speed_mps=_get_float_param("~trail_max_speed_mps", 2.5),
         trail_flyer_confirm_frames=int(rospy.get_param("~trail_flyer_confirm_frames", 2)),
         trail_flyer_cluster_radius_m=_get_float_param("~trail_flyer_cluster_radius_m", 0.25),
-        trail_entry_min_clearance_m=_get_float_param("~trail_entry_min_clearance_m", 0.15),
+        trail_entry_min_clearance_m=_get_float_param("~trail_entry_min_clearance_m", 0.0),
         trail_odom_jump_reset_m=_get_float_param("~trail_odom_jump_reset_m", 0.15),
         trail_loop_prune_radius_m=_get_float_param("~trail_loop_prune_radius_m", 0.35),
         trail_behind_robot_margin_m=_get_float_param("~trail_behind_robot_margin_m", 0.40),
