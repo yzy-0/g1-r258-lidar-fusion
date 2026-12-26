@@ -146,7 +146,7 @@ class PersonFollowConfig:
     trail_max_speed_mps: float = 2.5
     trail_flyer_confirm_frames: int = 2
     trail_flyer_cluster_radius_m: float = 0.25
-    trail_entry_min_clearance_m: float = 0.15
+    trail_entry_min_clearance_m: float = 0.0
     trail_odom_jump_reset_m: float = 0.15
     trail_loop_prune_radius_m: float = 0.35
     trail_behind_robot_margin_m: float = 0.40
@@ -199,12 +199,14 @@ class PersonFollowConfig:
             raise ValueError("invalid trail_following_enabled")
         for name in (
             "trail_min_step_m", "trail_max_step_m", "trail_max_speed_mps",
-            "trail_flyer_cluster_radius_m", "trail_entry_min_clearance_m",
+            "trail_flyer_cluster_radius_m",
             "trail_odom_jump_reset_m", "trail_loop_prune_radius_m",
             "trail_behind_robot_margin_m", "trail_max_length_m",
         ):
             if not _finite(getattr(self, name)) or float(getattr(self, name)) <= 0.0:
                 raise ValueError("invalid %s" % name)
+        if not _finite(self.trail_entry_min_clearance_m) or float(self.trail_entry_min_clearance_m) < 0.0:
+            raise ValueError("invalid trail_entry_min_clearance_m")
         if self.trail_max_step_m < self.trail_min_step_m:
             raise ValueError("trail_max_step_m must be >= trail_min_step_m")
         if (isinstance(self.trail_flyer_confirm_frames, bool)
@@ -1143,12 +1145,16 @@ class PersonFollowCore:
                 self.trail_odom_reset_count += 1
         self._last_eval_odom = (float(stamp_s), float(rx), float(ry))
 
-        # 2) Reject points pulled into obstacles/walls by depth background bias.
-        entry_clear = self._clearance(px, py)
-        if entry_clear is None or entry_clear < self.cfg.trail_entry_min_clearance_m:
-            self._trail_suspect = None
-            self._trim_trail(rx, ry)
-            return True
+        # 2) Optional static-map entry clearance check (disabled by default on
+        #    live LiDAR /map_pointcloud because the tracked person's own body
+        #    produces points at (px, py); target clearance 1 m behind the person
+        #    is still enforced by _clearance(tx, ty) >= min_clearance_m).
+        if self.cfg.trail_entry_min_clearance_m > 0.0:
+            entry_clear = self._clearance(px, py)
+            if entry_clear is None or entry_clear < self.cfg.trail_entry_min_clearance_m:
+                self._trail_suspect = None
+                self._trim_trail(rx, ry)
+                return True
 
         if not self._trail:
             self._trail.append(TrailPoint(float(stamp_s), float(px), float(py)))

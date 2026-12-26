@@ -1169,6 +1169,25 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(sim.core.state_reason, "TARGET_BLOCKED")
         self.assertEqual(sim.core.pop_shadow_goals(), [])
 
+    def test_trail_accepts_person_with_own_lidar_points_in_map_cloud(self):
+        """Live /map_pointcloud always contains the person's own LiDAR returns."""
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.3, goal_min_interval_s=0.1,
+            trail_following_enabled=True,
+        )
+        enroll(sim, x=1.8)
+        t = 101.2
+        for x in (2.0, 2.2, 2.4, 2.6, 2.8, 3.0):
+            # Include live LiDAR hits directly on the person's own legs at (x, 0).
+            person_cloud = [(x, 0.0), (x + 0.05, 0.04), (x - 0.04, -0.05)]
+            sim.feed(t, [obs(1, x, 0.0)], map_points=person_cloud)
+            t += 0.25
+        self.assertEqual(sim.core.state, pf.FOLLOWING)
+        self.assertEqual(sim.core.goal_selection_mode, "trail")
+        self.assertGreaterEqual(len(sim.core._trail), 5)
+        self.assertGreaterEqual(len(sim.core.pop_shadow_goals()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
