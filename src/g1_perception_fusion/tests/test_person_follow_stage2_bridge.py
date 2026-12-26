@@ -1438,8 +1438,11 @@ class CornerCoastingBridgeTests(unittest.TestCase):
         core, g, mono = self._make_coast_owned(enabled=True, hot_enabled=True)
         t1 = T0 + 100_000_000
         mono[0] = 501.0
-        core.on_person_status(t1, json.dumps(pstatus(
-            2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7)))
+        core.on_person_status(t1, json.dumps(dict(
+            pstatus(2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7),
+            last_goal_source_stamp_s=(t1 + 40_000_000) / 1e9,
+            trail_to_target_xy=[[0.0, 0.0], [2.0, 0.5]],
+        )))
         self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
         self.assertEqual(core.pop_outbound_stops(), [])
         # Coast hot update accepted while within 2.6 s budget.
@@ -1600,6 +1603,54 @@ class CornerCoastingBridgeTests(unittest.TestCase):
         self.assertEqual(core_wd.pop_outbound_hot_updates(), [])
         self.assertEqual(core_wd.pop_outbound_goals(), [])
         self.assertEqual(len(core_wd.pop_outbound_stops()), 1)
+
+    def test_task032_3_bidirectional_coast_pairing_and_lost_shadow_sync_stop(self):
+        # 1) statusFirst with mismatched stamp or endpoint MUST reject (0 hot_update).
+        core, g, mono = self._make_coast_owned(enabled=True, hot_enabled=True)
+        t1 = T0 + 100_000_000
+        mono[0] = 800.0
+        stamp_ns = t1 + 10_000_000
+        st = dict(
+            pstatus(2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7),
+            last_goal_source_stamp_s=stamp_ns / 1e9,
+            trail_to_target_xy=[[0.0, 0.0], [1.9, 0.7]],
+        )
+        core.on_person_status(t1 + 20_000_000, json.dumps(st))
+        # Wrong stamp (120 ms older) -> COAST_SHADOW_STAMP_MISMATCH
+        ok_bad_stamp = core.on_goal_shadow(
+            t1 + 30_000_000,
+            shadow(t1 + 30_000_000, x=2.4, y=1.0, stamp_ns=stamp_ns - 120_000_000),
+        )
+        self.assertFalse(ok_bad_stamp)
+        self.assertEqual(core.last_reject_reason, "COAST_SHADOW_STAMP_MISMATCH")
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+        # Matching stamp but wrong endpoint -> COAST_SHADOW_ENDPOINT_MISMATCH
+        ok_bad_end = core.on_goal_shadow(
+            t1 + 35_000_000,
+            shadow(t1 + 35_000_000, x=2.4, y=1.0, stamp_ns=stamp_ns),
+        )
+        self.assertFalse(ok_bad_end)
+        self.assertEqual(core.last_reject_reason, "COAST_SHADOW_ENDPOINT_MISMATCH")
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+
+        # 2) lostShadow: COASTING_CORNER status keeps advertising an unissued coast
+        #    goal stamp for > 0.30 s -> fail-closed COAST_GOAL_SYNC_LOST stop!
+        core_lost, g_lost, mono_l = self._make_coast_owned(enabled=True, hot_enabled=True)
+        tl = T0 + 100_000_000
+        mono_l[0] = 900.0
+        st_l = dict(
+            pstatus(2, state="COASTING_CORNER", reason="CORNER_TRAIL_COASTING", locked_id=7),
+            last_goal_source_stamp_s=(tl + 10_000_000) / 1e9,
+            trail_to_target_xy=[[0.0, 0.0], [1.9, 0.7]],
+        )
+        core_lost.on_person_status(tl + 20_000_000, json.dumps(st_l))
+        self.assertEqual(core_lost.state, pf.BRIDGE_OWNED_ACTIVE)
+        mono_l[0] = 900.35  # > 0.30 s without matching coast shadow arriving
+        core_lost.on_person_status(tl + 370_000_000, json.dumps(dict(st_l, state_seq=3)))
+        self.assertEqual(core_lost.state, pf.BRIDGE_STOPPING)
+        self.assertEqual(core_lost.state_reason, "COAST_GOAL_SYNC_LOST")
+        self.assertEqual(core_lost.pop_outbound_hot_updates(), [])
+        self.assertEqual(len(core_lost.pop_outbound_stops()), 1)
 
 
 if __name__ == "__main__":

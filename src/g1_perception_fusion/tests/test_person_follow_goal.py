@@ -1487,6 +1487,59 @@ class CornerCoastingTests(unittest.TestCase):
                 checked.add(node.name)
         self.assertEqual(checked, {"on_tracks", "on_odom", "on_timer"})
 
+    def test_task032_3_mid_coast_pullback_exact_segment_clearance_and_param_bounds(self):
+        # 1) Mid-coast obstacle on old coast goal forces immediate pullback (< 0.60 m
+        #    displacement AND < 1.0 s interval) without being throttled.
+        sim = Sim(
+            too_close_m=0.8, hold_max_m=1.2, goal_offset_m=1.0,
+            goal_min_displacement_m=0.60, goal_min_interval_s=1.0,
+            min_goal_from_robot_m=0.65, lost_timeout_s=1.5, counterfactual_lost_timeout_s=2.0,
+            trail_following_enabled=True, corner_coasting_enabled=True,
+        )
+        enroll(sim, x=1.5)
+        t = 101.2
+        steps = [
+            (0.15, 1.6, 0.0), (0.30, 1.8, 0.1), (0.45, 1.9, 0.35),
+            (0.60, 1.9, 0.70), (0.75, 1.9, 1.05), (0.80, 1.9, 1.35),
+        ]
+        for rx, px, py in steps:
+            sim.add_odom_to(t, x=rx, y=0.0)
+            sim.core.on_map_cloud(t, "map", FAR_MAP)
+            sim.core.on_tracks([obs(1, px - rx, py)], "base_link", t, t)
+            t += 0.20
+        sim.core.pop_shadow_goals()
+        sim.feed(t, [])
+        sim.feed(t + 0.26, [])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        g_entry = sim.core.pop_shadow_goals()[-1]
+        # 50 ms later, obstacle appears right on g_entry -> MUST force-emit pulled-back goal immediately!
+        sim.feed(t + 0.31, [], map_points=[(g_entry.x_m, g_entry.y_m)])
+        self.assertEqual(sim.core.state, pf.COASTING_CORNER)
+        pullback_goals = sim.core.pop_shadow_goals()
+        self.assertEqual(len(pullback_goals), 1)
+        self.assertGreaterEqual(
+            math.hypot(pullback_goals[0].x_m - g_entry.x_m, pullback_goals[0].y_m - g_entry.y_m),
+            0.25 - 1e-6,
+        )
+
+        # 2) Exact continuous point-to-segment clearance catches obstacle at (1.0625, 0.24)
+        #    on segment (0.8, 0) -> (1.5, 0) (which previously slipped past 0.20 m discrete sampling).
+        sim.core.on_map_cloud(t + 0.36, "map", [(1.0625, 0.24)])
+        self.assertFalse(sim.core._segment_clear(0.8, 0.0, 1.5, 0.0))
+        sim.core.on_map_cloud(t + 0.37, "map", [(1.0625, 0.26)])
+        self.assertTrue(sim.core._segment_clear(0.8, 0.0, 1.5, 0.0))
+
+        # 3) Tightened TASK-032 parameter bounds reject weakened configs.
+        for bad_kwargs in (
+            dict(corner_coast_enter_s=0.01),
+            dict(corner_edge_bearing_deg=15.0),
+            dict(corner_coast_max_dist_m=1.50),
+            dict(coast_oncoming_speed_mps=10.0),
+            dict(corner_coasting_enabled=True, min_clearance_m=0.01),
+        ):
+            with self.assertRaises(ValueError):
+                pf.PersonFollowConfig(enabled=True, dry_run=True, **bad_kwargs).validate()
+
 
 if __name__ == "__main__":
     unittest.main()

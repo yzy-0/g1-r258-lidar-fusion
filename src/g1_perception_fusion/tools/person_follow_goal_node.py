@@ -243,16 +243,24 @@ class PersonFollowConfig:
         ):
             if not _finite(getattr(self, name)) or float(getattr(self, name)) <= 0.0:
                 raise ValueError("invalid %s" % name)
-        if not (0.0 < self.corner_coast_enter_s <= 0.5):
+        if not (0.15 <= self.corner_coast_enter_s <= 0.50):
             raise ValueError("invalid corner_coast_enter_s")
-        if not (15.0 <= self.corner_edge_bearing_deg <= 60.0):
+        if not (20.0 <= self.corner_edge_bearing_deg <= 60.0):
             raise ValueError("invalid corner_edge_bearing_deg")
+        if not (0.25 <= self.corner_min_trail_ahead_m <= 1.0):
+            raise ValueError("invalid corner_min_trail_ahead_m")
         if not (0.25 <= self.corner_coast_max_duration_s <= 2.5):
             raise ValueError("invalid corner_coast_max_duration_s")
-        if not (0.35 <= self.corner_coast_max_dist_m <= 1.5):
+        if not (0.35 <= self.corner_coast_max_dist_m <= 1.4):
             raise ValueError("invalid corner_coast_max_dist_m")
+        if not (0.10 <= self.coast_oncoming_speed_mps <= 0.50):
+            raise ValueError("invalid coast_oncoming_speed_mps")
+        if not (self.coast_reacquire_ambiguity_radius_m >= 1.0):
+            raise ValueError("invalid coast_reacquire_ambiguity_radius_m")
         if not (self.coast_reacquire_min_span_s >= 0.15):
             raise ValueError("invalid coast_reacquire_min_span_s")
+        if self.corner_coasting_enabled is True and self.min_clearance_m < 0.25:
+            raise ValueError("corner_coasting_enabled requires min_clearance_m >= 0.25")
         if (isinstance(self.coast_reacquire_confirm_frames, bool)
                 or not isinstance(self.coast_reacquire_confirm_frames, int)
                 or self.coast_reacquire_confirm_frames < 3):
@@ -898,14 +906,40 @@ class PersonFollowCore:
         return True
 
     def _segment_clear(self, x0: float, y0: float, x1: float, y1: float) -> bool:
-        dist = math.hypot(x1 - x0, y1 - y0)
-        steps = max(1, int(math.ceil(dist / 0.20)))
-        for i in range(1, steps + 1):
-            t = i / float(steps)
-            sx = x0 + (x1 - x0) * t
-            sy = y0 + (y1 - y0) * t
-            clr = self._clearance(sx, sy)
-            if clr is None or clr < self.cfg.min_clearance_m:
+        """Exact continuous point-to-segment clearance against _map_points (zero sampling gap)."""
+        pts = self._map_points
+        if not pts:
+            return False
+        dx = float(x1) - float(x0)
+        dy = float(y1) - float(y0)
+        seg_len2 = dx * dx + dy * dy
+        if seg_len2 <= 1e-12:
+            clr = self._clearance(x0, y0)
+            return clr is not None and clr >= self.cfg.min_clearance_m
+        min_clr2 = self.cfg.min_clearance_m * self.cfg.min_clearance_m
+        if _np is not None:
+            try:
+                arr = _np.asarray(pts, dtype=_np.float64)
+                px = arr[:, 0] - float(x0)
+                py = arr[:, 1] - float(y0)
+                t = _np.clip((px * dx + py * dy) / seg_len2, 0.0, 1.0)
+                rx = px - t * dx
+                ry = py - t * dy
+                d2 = rx * rx + ry * ry
+                return bool(float(_np.min(d2)) >= min_clr2)
+            except Exception:
+                pass
+        for px_raw, py_raw in pts:
+            px = px_raw - float(x0)
+            py = py_raw - float(y0)
+            t = (px * dx + py * dy) / seg_len2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            rx = px - t * dx
+            ry = py - t * dy
+            if (rx * rx + ry * ry) < min_clr2:
                 return False
         return True
 
@@ -1164,10 +1198,26 @@ class PersonFollowCore:
             self._cancel(CANCEL_LOST, "CORNER_COAST_TRAIL_EXHAUSTED", now_s)
             return
         tx, ty, yaw, poly = pick
+        # TASK-032.3 (P0): If the safe coast target shifted/shortened (e.g. obstacle
+        # appeared on the old coast goal) or the old goal/segment is no longer clear,
+        # bypass normal displacement/interval throttle with force=True so the robot
+        # never keeps chasing an invalidated target; fail-closed if emission fails.
+        prev_goal = self.last_goal
+        need_force = (
+            prev_goal is None
+            or math.hypot(tx - prev_goal.x_m, ty - prev_goal.y_m) > 0.05
+            or (self._clearance(prev_goal.x_m, prev_goal.y_m) or 0.0) < self.cfg.min_clearance_m
+            or not self._segment_clear(rx, ry, prev_goal.x_m, prev_goal.y_m)
+        )
+        if need_force:
+            emitted = self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry, force=True)
+            if not emitted:
+                self._record_outcome("CANCEL_LOST_CORNER_EMIT_FAILED")
+                self._cancel(CANCEL_LOST, "CORNER_COAST_GOAL_EMIT_FAILED", now_s)
+                return
         self.goal_selection_mode = "corner_coast"
         self._trail_to_target_xy = poly
         self._set_state(COASTING_CORNER, "CORNER_TRAIL_COASTING", now_s)
-        self._maybe_emit_goal(tx, ty, yaw, stamp_s, rx, ry)
 
     def tick(self, now_s: float) -> None:
         """Timer-driven checks that must work even when callbacks stop."""
