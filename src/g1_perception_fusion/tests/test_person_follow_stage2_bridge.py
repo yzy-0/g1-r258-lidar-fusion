@@ -1151,5 +1151,202 @@ class ConcurrencyAndSmallTests(unittest.TestCase):
         self.assertEqual(s["active_issue_stamp_ns"], g.issue_stamp_ns)
 
 
+class FollowHotUpdateTests(unittest.TestCase):
+    """TASK-031 Stage B: bridge hot-update channel (P0-4)."""
+
+    def _make_hot_core(self, now=T0, *, enabled=True, connected=True, mono_box=None):
+        if mono_box is None:
+            mono_box = [1000.25]
+        cfg = pf.Stage2BridgeConfig(follow_hot_update_enabled=enabled)
+        cfg.validate()
+        core = pf.Stage2BridgeCore(cfg, speed_params=SPEED_PARAMS,
+                                   monotonic_fn=lambda: mono_box[0])
+        core.set_transport_ready(True, True, connected)
+        core.on_person_status(now, json.dumps(pstatus(1)))
+        core.on_controller_status(now, json.dumps(ctrl_status()))
+        core.on_execution_status(now, json.dumps(exec_status()))
+        return core, mono_box
+
+    def _ack_with_seq(self, core, now, issue_stamp, *, key="goal-key-1", seq=7,
+                      pose=(0.0, 0.0, 0.0)):
+        core.on_goal_context(now, json.dumps({
+            "goal_source_stamp_ns": str(issue_stamp),
+            "goal_key": key,
+            "goal_source_seq": seq,
+        }))
+        core.on_controller_status(now, json.dumps(ctrl_status()))
+        core.on_execution_status(now, json.dumps(exec_status(
+            source=str(issue_stamp), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key=key, seq=seq, pose=pose)))
+
+    def test_default_disabled_never_emits_hot_update_and_ast_guarded(self):
+        cfg = pf.Stage2BridgeConfig()
+        self.assertFalse(cfg.follow_hot_update_enabled)
+        core, _ = self._make_hot_core(T0, enabled=False, connected=True)
+        ok1, g1 = issue_goal(core, T0, x=1.5, y=0.0)
+        self.assertTrue(ok1)
+        self._ack_with_seq(core, T0 + 10_000_000, g1.issue_stamp_ns, key="k1", seq=3)
+        t2 = T0 + 1_000_000_000
+        core.on_person_status(t2, json.dumps(pstatus(2)))
+        core.on_controller_status(t2, json.dumps(ctrl_status()))
+        core.on_execution_status(t2, json.dumps(exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k1", seq=3, pose=(0.0, 0.0, 0.0))))
+        ok2, g2 = issue_goal(core, t2, x=2.5, y=0.0, stamp_ns=t2 - 40_000_000)
+        self.assertTrue(ok2)
+        self.assertIsNotNone(g2)
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+        self.assertEqual(core.issued_hot_update_count, 0)
+        # Verify hot_update_pub is only constructed under follow_hot_update_enabled guard.
+        src = (TOOLS_DIR / "person_follow_stage2_bridge.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        hot_pubs = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.IfExp) and isinstance(node.body, ast.Call):
+                for arg in node.body.args:
+                    if isinstance(arg, ast.Constant) and arg.value == "/navigation/follow_target_update":
+                        hot_pubs.append(node)
+        self.assertEqual(len(hot_pubs), 1)
+        self.assertIn("follow_hot_update_enabled", ast.dump(hot_pubs[0].test))
+
+    def test_hot_update_single_goal_key_monotonic_and_poses(self):
+        core, mono = self._make_hot_core(T0, enabled=True, connected=True)
+        # Initial goal still enforces >= 0.60 m short-path guard.
+        ok_short, g_short = issue_goal(core, T0, x=0.40, y=0.0, stamp_ns=T0 - 60_000_000)
+        self.assertFalse(ok_short)
+        self.assertIsNone(g_short)
+        self.assertEqual(core.last_reject_reason, "SHORT_PATH_TOO_CLOSE")
+
+        # Initial goal >= 0.60 m goes via /move_base_simple/goal.
+        ok1, g1 = issue_goal(core, T0, x=1.5, y=0.0, stamp_ns=T0 - 50_000_000)
+        self.assertTrue(ok1, core.last_reject_reason)
+        self.assertIsNotNone(g1)
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+        self._ack_with_seq(core, T0 + 10_000_000, g1.issue_stamp_ns, key="k-live", seq=12,
+                           pose=(0.2, 0.0, 0.0))
+        self.assertEqual(core.active_goal_source_seq, 12)
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+
+        # Follow-up shadow uses hot-update channel (allows >= 0.25 m short goal).
+        t2 = T0 + 100_000_000
+        mono[0] = 2345.678
+        st2 = pstatus(2)
+        st2["trail_to_target_xy"] = [[0.4, 0.05], [0.55, 0.10], [0.65, 0.15]]
+        core.on_person_status(t2, json.dumps(st2))
+        core.on_controller_status(t2, json.dumps(ctrl_status()))
+        core.on_execution_status(t2, json.dumps(exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-live", seq=12, pose=(0.2, 0.0, 0.0))))
+        ok2 = core.on_goal_shadow(t2, shadow(t2, x=0.65, y=0.15, yaw=0.3,
+                                             stamp_ns=t2 - 20_000_000))
+        self.assertTrue(ok2, core.last_reject_reason)
+        self.assertEqual(core.pop_outbound_goals(), [])
+        updates = core.pop_outbound_hot_updates()
+        self.assertEqual(len(updates), 1)
+        u1 = updates[0]
+        self.assertEqual(core.state, pf.BRIDGE_OWNED_ACTIVE)
+        self.assertEqual(core.active_goal_key, "k-live")
+        self.assertEqual(core.active_issue_stamp_ns, g1.issue_stamp_ns)
+        self.assertEqual(u1.goal_key, "k-live")
+        self.assertEqual(u1.goal_source_stamp_ns, g1.issue_stamp_ns)
+        self.assertEqual(u1.goal_source_seq, 12)
+        self.assertEqual(u1.update_seq, 1)
+        self.assertAlmostEqual(u1.source_monotonic_s, 2345.678, places=6)
+        self.assertEqual(u1.poses[0], (0.2, 0.0))
+        self.assertEqual(u1.poses[-1], (0.65, 0.15))
+        payload = json.loads(u1.to_json())
+        self.assertEqual(payload["update_seq"], 1)
+        self.assertEqual(payload["goal_source_seq"], 12)
+
+        # Second hot update increments update_seq and caps oversized trail <= 200.
+        t3 = t2 + 100_000_000
+        mono[0] = 2345.778
+        st3 = pstatus(3)
+        st3["trail_to_target_xy"] = [[0.2 + 0.06 * i, 0.0] for i in range(1, 260)]
+        core.on_person_status(t3, json.dumps(st3))
+        core.on_execution_status(t3, json.dumps(exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-live", seq=12, pose=(0.2, 0.0, 0.0))))
+        ok3 = core.on_goal_shadow(t3, shadow(t3, x=2.2, y=0.4, yaw=0.2,
+                                             stamp_ns=t3 - 20_000_000))
+        self.assertTrue(ok3, core.last_reject_reason)
+        u2 = core.pop_outbound_hot_updates()[0]
+        self.assertEqual(u2.update_seq, 2)
+        self.assertLessEqual(len(u2.poses), 200)
+        self.assertEqual(u2.poses[0], (0.2, 0.0))
+        self.assertEqual(u2.poses[-1], (2.2, 0.4))
+        self.assertEqual(core.issued_goal_count, 1)
+        self.assertEqual(core.issued_hot_update_count, 2)
+        sd = core.status_dict(t3)
+        self.assertTrue(sd["follow_hot_update_enabled"])
+        self.assertTrue(sd["hot_update_connected"])
+        self.assertEqual(sd["follow_update_seq"], 2)
+        self.assertEqual(sd["issued_hot_update_count"], 2)
+
+        # Still rejects hot update closer than hot_update_min_goal_distance_m (0.25 m).
+        t4 = t3 + 100_000_000
+        ok4 = core.on_goal_shadow(t4, shadow(t4, x=0.35, y=0.0, yaw=0.0,
+                                             stamp_ns=t4 - 20_000_000))
+        self.assertFalse(ok4)
+        self.assertEqual(core.last_reject_reason, "SHORT_PATH_TOO_CLOSE")
+
+    def test_disconnected_hot_update_falls_back_to_goal_and_reset_on_stop_or_complete(self):
+        core, _ = self._make_hot_core(T0, enabled=True, connected=False)
+        ok1, g1 = issue_goal(core, T0, x=1.5, y=0.0)
+        self.assertTrue(ok1)
+        self._ack_with_seq(core, T0 + 10_000_000, g1.issue_stamp_ns, key="k-fb", seq=5)
+        t2 = T0 + 100_000_000
+        core.on_person_status(t2, json.dumps(pstatus(2)))
+        core.on_execution_status(t2, json.dumps(exec_status(
+            source=str(g1.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-fb", seq=5)))
+        # Disconnected: cannot use 0.25 m hot-update path, falls back to /move_base_simple/goal.
+        ok2, g2 = issue_goal(core, t2, x=2.0, y=0.0, stamp_ns=t2 - 20_000_000)
+        self.assertTrue(ok2)
+        self.assertIsNotNone(g2)
+        self.assertEqual(core.pop_outbound_hot_updates(), [])
+
+        # External /task/stop resets follow_update_seq & active_goal_source_seq and latches yield.
+        core2, _ = self._make_hot_core(T0, enabled=True, connected=True)
+        ok, g = issue_goal(core2, T0, x=1.5, y=0.0)
+        self.assertTrue(ok)
+        self._ack_with_seq(core2, T0 + 10_000_000, g.issue_stamp_ns, key="k-stop", seq=9)
+        t_u = T0 + 80_000_000
+        core2.on_person_status(t_u, json.dumps(pstatus(2)))
+        core2.on_execution_status(t_u, json.dumps(exec_status(
+            source=str(g.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-stop", seq=9)))
+        self.assertTrue(core2.on_goal_shadow(t_u, shadow(t_u, x=2.2, y=0.0, stamp_ns=t_u - 10_000_000)))
+        self.assertEqual(core2.follow_update_seq, 1)
+        core2.pop_outbound_hot_updates()
+        core2.on_external_stop(t_u + 10_000_000, t_u + 5_000_000)
+        self.assertEqual(core2.state, pf.BRIDGE_YIELDED_EXTERNAL_STOP)
+        self.assertEqual(core2.follow_update_seq, 0)
+        self.assertIsNone(core2.active_goal_source_seq)
+        self.assertFalse(core2.on_goal_shadow(t_u + 20_000_000,
+                                              shadow(t_u + 20_000_000, x=2.6, y=0.0,
+                                                     stamp_ns=t_u + 15_000_000)))
+        self.assertEqual(core2.pop_outbound_hot_updates(), [])
+
+        # GOAL_COMPLETED also clears follow_update_seq and active_goal_source_seq.
+        core3, _ = self._make_hot_core(T0, enabled=True, connected=True)
+        ok, g3 = issue_goal(core3, T0, x=1.5, y=0.0)
+        self.assertTrue(ok)
+        self._ack_with_seq(core3, T0 + 10_000_000, g3.issue_stamp_ns, key="k-done", seq=4)
+        t_c = T0 + 80_000_000
+        core3.on_person_status(t_c, json.dumps(pstatus(2)))
+        core3.on_execution_status(t_c, json.dumps(exec_status(
+            source=str(g3.issue_stamp_ns), active=True, have_target=True,
+            fsm="EXEC_TRAJ", key="k-done", seq=4)))
+        self.assertTrue(core3.on_goal_shadow(t_c, shadow(t_c, x=2.0, y=0.0, stamp_ns=t_c - 10_000_000)))
+        self.assertEqual(core3.follow_update_seq, 1)
+        core3.on_execution_status(t_c + 20_000_000, json.dumps(exec_status(
+            source=str(g3.issue_stamp_ns), active=False, have_target=False,
+            fsm="WAIT_TARGET", wait="COMPLETED", term="COMPLETED", key="k-done", seq=4)))
+        self.assertEqual(core3.state, pf.BRIDGE_IDLE)
+        self.assertEqual(core3.follow_update_seq, 0)
+        self.assertIsNone(core3.active_goal_source_seq)
+
+
 if __name__ == "__main__":
     unittest.main()

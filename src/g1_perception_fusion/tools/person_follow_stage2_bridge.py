@@ -360,6 +360,7 @@ class Stage2BridgeConfig:
     speed_limit_mps: float = 0.30
     max_vy_limit_mps: float = SAFE_MAX_VY_LIMIT_MPS
     min_goal_distance_m: float = 0.60
+    hot_update_min_goal_distance_m: float = 0.25
     max_goal_distance_m: float = 5.0
     goal_same_pos_tol_m: float = 0.05
     goal_same_yaw_tol_rad: float = 0.05
@@ -369,6 +370,7 @@ class Stage2BridgeConfig:
     stop_queue_size: int = 10
     command_empty_max_age_ns: int = 300_000_000
     allow_elevated_speed_limit: bool = False
+    follow_hot_update_enabled: bool = False
 
     def validate(self) -> None:
         for name in ("status_max_age_ns", "nav_status_max_age_ns", "shadow_max_age_ns",
@@ -379,6 +381,8 @@ class Stage2BridgeConfig:
                 raise ValueError("invalid %s" % name)
         if type(self.allow_elevated_speed_limit) is not bool:
             raise ValueError("invalid allow_elevated_speed_limit")
+        if type(self.follow_hot_update_enabled) is not bool:
+            raise ValueError("invalid follow_hot_update_enabled")
         if (isinstance(self.handoff_grace_s, bool)
                 or not _finite(self.handoff_grace_s) or self.handoff_grace_s < 0.0):
             raise ValueError("invalid handoff_grace_s")
@@ -396,6 +400,8 @@ class Stage2BridgeConfig:
             raise ValueError("invalid max_vy_limit_mps")
         if not (0.0 < self.min_goal_distance_m < self.max_goal_distance_m):
             raise ValueError("invalid distance guards")
+        if not (0.0 < self.hot_update_min_goal_distance_m <= self.min_goal_distance_m):
+            raise ValueError("invalid hot_update_min_goal_distance_m")
         if self.stop_retry_interval_ns > self.stop_cooldown_ns:
             raise ValueError("stop retry interval exceeds cooldown")
         if not (0.0 < self.quaternion_norm_tol < 0.1):
@@ -433,6 +439,33 @@ class OutboundStop:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class OutboundHotUpdate:
+    goal_key: str
+    goal_source_stamp_ns: int
+    goal_source_seq: int
+    update_seq: int
+    source_monotonic_s: float
+    target_x: float
+    target_y: float
+    target_yaw: float
+    poses: Tuple[Tuple[float, float], ...]
+
+    def to_json(self) -> str:
+        return json.dumps({
+            "schema_version": 1,
+            "goal_key": str(self.goal_key),
+            "goal_source_stamp_ns": int(self.goal_source_stamp_ns),
+            "goal_source_seq": int(self.goal_source_seq),
+            "update_seq": int(self.update_seq),
+            "source_monotonic_s": float(self.source_monotonic_s),
+            "target_x": float(self.target_x),
+            "target_y": float(self.target_y),
+            "target_yaw": float(self.target_yaw),
+            "poses": [[float(x), float(y)] for x, y in self.poses],
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 class Stage2BridgeCore:
     """Ownership / arbitration / stop contract state machine (no ROS imports)."""
 
@@ -441,9 +474,11 @@ class Stage2BridgeCore:
                  confirm_real_motion: bool = True,
                  lease_held: bool = True,
                  speed_guard_ok: bool = True,
-                 speed_params: Optional[Mapping[str, object]] = None):
+                 speed_params: Optional[Mapping[str, object]] = None,
+                 monotonic_fn=None):
         self.cfg = config or Stage2BridgeConfig()
         self.cfg.validate()
+        self._monotonic_fn = monotonic_fn if monotonic_fn is not None else time.monotonic
         self.stage2_live_enabled = stage2_live_enabled is True
         self.confirm_real_motion = confirm_real_motion is True
         self.lease_held = lease_held is True
@@ -453,6 +488,7 @@ class Stage2BridgeCore:
         if speed_params is not None:
             self._store_speed_params(speed_params)
         self.transport_ready = False
+        self.hot_update_connected = False
 
         self.state = BRIDGE_IDLE
         self.state_reason = "STARTING"
@@ -478,6 +514,9 @@ class Stage2BridgeCore:
         self.pending_since_ns: Optional[int] = None
         self.active_issue_stamp_ns: Optional[int] = None
         self.active_goal_key: Optional[str] = None
+        self.active_goal_source_seq: Optional[int] = None
+        self.follow_update_seq: int = 0
+        self.issued_hot_update_count: int = 0
         self.previous_active_issue_stamp_ns: Optional[int] = None
         self.handoff_ack_ns: Optional[int] = None
         self.active_exec_seen = False
@@ -500,6 +539,7 @@ class Stage2BridgeCore:
         self.stop_acknowledged = False
         self._stop_retry_epoch_ns: int = 0
         self._out_goals: List[OutboundGoal] = []
+        self._out_hot_updates: List[OutboundHotUpdate] = []
         self._out_stops: List[OutboundStop] = []
         self._last_person_state_key: Optional[Tuple[object, ...]] = None
         self._distance_hold_stop_seq: Optional[int] = None
@@ -560,12 +600,19 @@ class Stage2BridgeCore:
         self.pending_since_ns = None
         self.active_issue_stamp_ns = None
         self.active_goal_key = None
+        self.active_goal_source_seq = None
+        self.follow_update_seq = 0
         self.previous_active_issue_stamp_ns = None
 
     # ------------------------------------------------------------ outbox/IO
     def pop_outbound_goals(self) -> List[OutboundGoal]:
         out = list(self._out_goals)
         self._out_goals.clear()
+        return out
+
+    def pop_outbound_hot_updates(self) -> List[OutboundHotUpdate]:
+        out = list(self._out_hot_updates)
+        self._out_hot_updates.clear()
         return out
 
     def pop_outbound_stops(self) -> List[OutboundStop]:
@@ -576,10 +623,12 @@ class Stage2BridgeCore:
     def note_goal_published(self, sequence: Optional[int]) -> None:
         self.last_goal_seq = _as_int(sequence)
 
-    def set_transport_ready(self, goal_connected: bool, stop_connected: bool) -> None:
+    def set_transport_ready(self, goal_connected: bool, stop_connected: bool,
+                            hot_update_connected: bool = False) -> None:
         # The ROS layer decides exactly how the stop subscriber set is
         # confirmed; the pure core only needs an explicit readiness signal.
         self.transport_ready = bool(goal_connected) and bool(stop_connected)
+        self.hot_update_connected = bool(hot_update_connected)
 
     def set_lease_held(self, held: bool) -> None:
         self.lease_held = held is True
@@ -609,20 +658,77 @@ class Stage2BridgeCore:
         return (p.get("state") == "FOLLOWING" and p.get("enabled") is True
                 and p.get("dry_run") is True and p.get("locked_id") is not None)
 
+    def _can_send_hot_update(self) -> bool:
+        return (self.cfg.follow_hot_update_enabled is True
+                and self.state == BRIDGE_OWNED_ACTIVE
+                and bool(self.active_goal_key)
+                and self.active_issue_stamp_ns is not None
+                and self.active_goal_source_seq is not None
+                and self.active_goal_source_seq >= 0
+                and self.hot_update_connected)
+
+    def _build_hot_update_poses(self, target_x: float, target_y: float) -> Tuple[Tuple[float, float], ...]:
+        pts: List[Tuple[float, float]] = []
+        e = self.execution_status or {}
+        pose = e.get("pose")
+        if isinstance(pose, (list, tuple)) and len(pose) >= 2 and all(_finite(v) for v in pose[:2]):
+            pts.append((float(pose[0]), float(pose[1])))
+        p = self.person_status or {}
+        raw_poly = p.get("trail_to_target_xy")
+        if isinstance(raw_poly, (list, tuple)):
+            for item in raw_poly:
+                if (isinstance(item, (list, tuple)) and len(item) >= 2
+                        and _finite(item[0]) and _finite(item[1])):
+                    pt = (float(item[0]), float(item[1]))
+                    if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) >= 0.05:
+                        pts.append(pt)
+        end = (float(target_x), float(target_y))
+        if not pts:
+            pts.append((end[0] - 0.1, end[1]))
+        if math.hypot(end[0] - pts[-1][0], end[1] - pts[-1][1]) >= 0.02 or len(pts) < 2:
+            pts.append(end)
+        else:
+            pts[-1] = end
+        if len(pts) > 200:
+            step = max(1, (len(pts) - 2) // 198)
+            pts = [pts[0]] + pts[1:-1:step][:198] + [pts[-1]]
+        return tuple(pts)
+
     # ---------------------------------------------------------- shadow goals
     def _issue_goal(self, now_ns: int, shadow: ShadowGoal, norm: float) -> None:
+        qx, qy, qz, qw = shadow.qx / norm, shadow.qy / norm, shadow.qz / norm, shadow.qw / norm
+        yaw = _quat_yaw(qx, qy, qz, qw)
+        if self._can_send_hot_update():
+            assert self.active_goal_key is not None
+            assert self.active_issue_stamp_ns is not None
+            assert self.active_goal_source_seq is not None
+            self.follow_update_seq += 1
+            self.issued_hot_update_count += 1
+            self.last_issued_target = (float(shadow.x_m), float(shadow.y_m), float(yaw))
+            self.last_shadow_stamp_ns = int(shadow.stamp_ns)
+            self._out_hot_updates.append(OutboundHotUpdate(
+                goal_key=str(self.active_goal_key),
+                goal_source_stamp_ns=int(self.active_issue_stamp_ns),
+                goal_source_seq=int(self.active_goal_source_seq),
+                update_seq=int(self.follow_update_seq),
+                source_monotonic_s=float(self._monotonic_fn()),
+                target_x=float(shadow.x_m),
+                target_y=float(shadow.y_m),
+                target_yaw=float(yaw),
+                poses=self._build_hot_update_poses(shadow.x_m, shadow.y_m),
+            ))
+            return
         # Preserve an old active issue while the newly issued one is unacked.
         if self.state == BRIDGE_OWNED_ACTIVE and self.active_issue_stamp_ns is not None:
             self.previous_active_issue_stamp_ns = self.active_issue_stamp_ns
         issue_stamp = max(int(now_ns), int(self.last_issued_stamp_ns) + 1,
                           int(self.last_stop_cutoff_guard_ns))
-        qx, qy, qz, qw = shadow.qx / norm, shadow.qy / norm, shadow.qz / norm, shadow.qw / norm
-        yaw = _quat_yaw(qx, qy, qz, qw)
         self.last_issued_stamp_ns = issue_stamp
         self.last_issued_target = (float(shadow.x_m), float(shadow.y_m), float(yaw))
         self.last_shadow_stamp_ns = int(shadow.stamp_ns)
         self.pending_issue_stamp_ns = issue_stamp
         self.pending_since_ns = int(now_ns)
+        self.follow_update_seq = 0
         self.state = BRIDGE_PENDING_ACK
         self.state_reason = "GOAL_SENT"
         self.state_since_ns = int(now_ns)
@@ -705,7 +811,10 @@ class Stage2BridgeCore:
                     px, py = float(pose[0]), float(pose[1])
                     distance = math.hypot(float(shadow.x_m) - px,
                                           float(shadow.y_m) - py)
-                    effective_min = (self.cfg.min_goal_distance_m
+                    base_min = (self.cfg.hot_update_min_goal_distance_m
+                                if self._can_send_hot_update()
+                                else self.cfg.min_goal_distance_m)
+                    effective_min = (base_min
                                      + self.cfg.speed_limit_mps * (pose_age_ns / 1e9))
                     if distance < effective_min:
                         reasons.append("SHORT_PATH_TOO_CLOSE")
@@ -994,6 +1103,8 @@ class Stage2BridgeCore:
                     self._remember_retired(self.active_issue_stamp_ns)
                     self.active_issue_stamp_ns = None
                     self.active_goal_key = None
+                    self.active_goal_source_seq = None
+                    self.follow_update_seq = 0
                     self.previous_active_issue_stamp_ns = None
                     self._set_state(BRIDGE_IDLE, "GOAL_COMPLETED", now)
                 elif terminal == "STOPPED":
@@ -1032,6 +1143,8 @@ class Stage2BridgeCore:
                     self._remember_retired(old)
                 self.active_issue_stamp_ns = int(source)
                 self.active_goal_key = key
+                self.active_goal_source_seq = _as_int(ctx.get("goal_source_seq"))
+                self.follow_update_seq = 0
                 self.previous_active_issue_stamp_ns = old
                 self.handoff_ack_ns = now
                 self.active_exec_seen = False
@@ -1237,6 +1350,11 @@ class Stage2BridgeCore:
             "stop_acknowledged": bool(self.stop_acknowledged),
             "foreign_owner_detected": bool(self.foreign_owner_detected),
             "issued_goal_count": int(self.issued_goal_count),
+            "issued_hot_update_count": int(self.issued_hot_update_count),
+            "follow_hot_update_enabled": bool(self.cfg.follow_hot_update_enabled),
+            "hot_update_connected": bool(self.hot_update_connected),
+            "active_goal_source_seq": self.active_goal_source_seq,
+            "follow_update_seq": int(self.follow_update_seq),
             "stop_sent_count": int(self.stop_sent_count),
             "last_cmd_vel_mps": self.last_cmd_vel_mps,
             "rejected_shadow_count": int(self.rejected_shadow_count),
@@ -1343,6 +1461,7 @@ def main() -> None:
     lease_path = str(rospy.get_param("~lease_path", DEFAULT_LEASE_PATH))
     session_path = str(rospy.get_param("~low_speed_session_file", DEFAULT_SESSION_PATH))
     raw_allow_elevated = rospy.get_param("~allow_elevated_speed_limit", False)
+    raw_hot_update = rospy.get_param("~follow_hot_update_enabled", False)
     try:
         cfg = Stage2BridgeConfig(
             speed_limit_mps=float(rospy.get_param("~speed_limit_mps", SAFE_SPEED_LIMIT_MPS)),
@@ -1350,6 +1469,7 @@ def main() -> None:
             overspeed_mps=float(rospy.get_param("~overspeed_mps", SAFE_OVERSPEED_MPS)),
             handoff_grace_s=float(rospy.get_param("~handoff_grace_s", 1.0)),
             allow_elevated_speed_limit=raw_allow_elevated,
+            follow_hot_update_enabled=raw_hot_update,
         )
         cfg.validate()
     except Exception as exc:
@@ -1381,6 +1501,8 @@ def main() -> None:
         bridge_pub = rospy.Publisher("/person_follow/bridge_status", String, queue_size=10)
         goal_pub = rospy.Publisher("/move_base_simple/goal", PoseStamped, queue_size=cfg.goal_queue_size)
         stop_pub = rospy.Publisher("/task/stop", PoseStamped, queue_size=cfg.stop_queue_size)
+        hot_update_pub = (rospy.Publisher("/navigation/follow_target_update", String, queue_size=4)
+                          if cfg.follow_hot_update_enabled is True else None)
         last_status_ns = [0]
         last_speed_probe_ns = [0]
 
@@ -1428,6 +1550,9 @@ def main() -> None:
                     # rospy overwrites msg.header.seq during publish(); record the
                     # value actually sent for auxiliary logging only.
                     core.note_goal_published(msg.header.seq)
+                for upd in core.pop_outbound_hot_updates():
+                    if hot_update_pub is not None:
+                        hot_update_pub.publish(String(data=upd.to_json()))
 
         def on_person_status(msg: String) -> None:
             with core_lock:
@@ -1491,7 +1616,9 @@ def main() -> None:
                     core.apply_speed_guard(now, res.ok, res.reason, params)
                 goal_conn = goal_pub.get_num_connections() > 0
                 stop_conn = stop_pub.get_num_connections() >= 2
-                core.set_transport_ready(goal_conn, stop_conn)
+                hot_conn = (hot_update_pub.get_num_connections() > 0
+                            if hot_update_pub is not None else False)
+                core.set_transport_ready(goal_conn, stop_conn, hot_conn)
                 core.tick(now)
                 drain_outbox()
                 publish_bridge_status(now)
